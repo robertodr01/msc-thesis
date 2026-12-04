@@ -1,6 +1,7 @@
 import torch
 
-from graph_energy.cli import candidates, first_edit_metrics
+from graph_energy.edits import candidates
+from graph_energy.evaluate import first_edit_metrics
 
 
 def test_first_edit_metrics_ignore_invalid_actions_and_allow_tied_optima():

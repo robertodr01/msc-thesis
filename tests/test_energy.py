@@ -1,7 +1,8 @@
 import torch
 
-from graph_energy.cli import candidates, evaluate_analytical
+from graph_energy.edits import candidates
 from graph_energy.energy import analytical_energy, exact_differences
+from graph_energy.refinement import evaluate_analytical
 from graph_energy.utils.device import DeviceManager
 
 

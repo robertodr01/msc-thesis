@@ -6,6 +6,17 @@ molecules. A small dense GNN either predicts the change in reconstruction error
 and current bonds. The clean molecule provides supervision and evaluation labels.
 TorchMolecule supplies the dataset and PyTorch Lightning manages training.
 
+## Code layout
+
+- `data/prepare.py` converts TorchMolecule SMILES to padded graphs and writes the splits.
+- `data/loaders.py` loads the shared `atoms`, `current`, `clean` tensor format.
+- `edits.py` defines candidates and reconstruction targets.
+- `models/edit_model.py` contains the dense scorer and its Lightning losses.
+- `train.py` fits models and selects checkpoints by validation loss.
+- `evaluate.py` loads checkpoints and measures held-out reconstruction.
+- `energy.py` defines the analytical reference. `refinement.py` compares the greedy policies.
+- `cli.py` handles arguments and dispatches commands.
+
 ## 1. Set up the environment
 
 From the repository root, with Conda and uv installed, run the creation command
