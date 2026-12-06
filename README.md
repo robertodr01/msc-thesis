@@ -1,106 +1,122 @@
-# Molecular graph refinement on QM9
+# Graph-EBT on QM9
 
-This thesis prototype compares two ways to score bond edits on corrupted QM9
-molecules. A small dense GNN either predicts the change in reconstruction error
-(ΔE) or classifies whether the edit is beneficial. Both models see atom identities
-and current bonds. The clean molecule provides supervision and evaluation labels.
-TorchMolecule supplies the dataset and PyTorch Lightning manages training.
+Can gradient descent on a learned graph energy improve binary link prediction
+as the inference budget grows? The experiment compares one learned energy
+model at several refinement budgets with a direct Graph Transformer.
 
-## Code layout
+## Setup on Apple Silicon
 
-- `data/prepare.py` converts TorchMolecule SMILES to padded graphs and writes the splits.
-- `data/loaders.py` loads the shared `atoms`, `current`, `clean` tensor format.
-- `edits.py` defines candidates and reconstruction targets.
-- `models/edit_model.py` contains the dense scorer and its Lightning losses.
-- `train.py` fits models and selects checkpoints by validation loss.
-- `evaluate.py` loads checkpoints and measures held-out reconstruction.
-- `energy.py` defines the analytical reference. `refinement.py` compares the greedy policies.
-- `cli.py` handles arguments and dispatches commands.
-
-## 1. Set up the environment
-
-From the repository root, with Conda and uv installed, run the creation command
-once. Dependencies are installed from `uv.lock`.
+Run from the repository root with Python 3.12 and uv. If needed, create the
+local interpreter with `conda create --prefix .conda-env python=3.12`.
 
 ```bash
-conda create --prefix .conda-env python=3.12 -y
 conda activate "$PWD/.conda-env"
 export VIRTUAL_ENV="$CONDA_PREFIX"
 uv sync --active --locked
-```
-
-## 2. Run a CPU smoke test
-
-The first preparation downloads QM9 into `data/catalog`. This profile prepares
-128 eligible molecules and trains each model for two epochs.
-
-```bash
-uv run --active --locked graph-energy prepare --dataset qm9 --limit 128 --seed 42
-uv run --active --locked graph-energy train --objective reconstruction --accelerator cpu --epochs 2
-uv run --active --locked graph-energy evaluate --objective reconstruction --accelerator cpu
-```
-
-## 3. Run Stage 1 on full QM9
-
-Prepare all eligible molecules with up to nine heavy atoms and scaffold-based
-train, validation and test splits. Corruption is set to 15% per eligible pair.
-
-```bash
-uv run --active --locked graph-energy prepare \
-  --dataset qm9 --limit 0 --max-nodes 9 --corruption 0.15 --seed 42 \
-  --data data/qm9-stage1-full
-
-caffeinate -dimsu uv run --active --locked graph-energy train \
-  --objective reconstruction --accelerator mps --epochs 100 --patience 10 --seed 42 \
-  --data data/qm9-stage1-full --output artifacts/qm9-stage1-full-early-stop
-
-uv run --active --locked graph-energy evaluate \
-  --objective reconstruction --accelerator mps \
-  --data data/qm9-stage1-full --output artifacts/qm9-stage1-full-early-stop
-```
-
-On other platforms, omit `caffeinate -dimsu` and use `--accelerator auto` or
-`--accelerator cpu`. The run saves `delta.ckpt` and `direct.ckpt` under the
-output directory. Each model selects its checkpoint by its own validation loss
-and stops after ten validation checks without improvement. Evaluation prints
-PR-AUC (average precision), F1 at the zero threshold, the proportion of
-improvable graphs whose first-ranked edit is beneficial, and mean first-edit
-regret across graphs with valid candidates.
-
-Select another compatible TorchMolecule dataset with `prepare --dataset NAME
---max-nodes N --data PATH`. Training reads that same prepared tensor format.
-
-## 4. Run the analytical refinement smoke experiment
-
-This uses the data prepared in section 2 and writes a separate checkpoint.
-
-```bash
-uv run --active --locked graph-energy train \
-  --objective analytical --accelerator mps --epochs 30 \
-  --data data/qm9-smoke --output artifacts/qm9-analytical-smoke
-uv run --active --locked graph-energy evaluate \
-  --objective analytical --accelerator mps --top-k 5 --max-steps 12 \
-  --data data/qm9-smoke --output artifacts/qm9-analytical-smoke
-```
-
-The teacher penalizes squared excess bond valence and isolated heavy atoms.
-This graph heuristic does not enforce global connectivity or molecular validity.
-Evaluation compares predicted and exhaustive greedy refinement using the same
-negative-score stopping rule and edit budget. It also compares a hybrid that
-checks the exact ΔE of the top five predictions before committing an edit.
-Use `--top-k` to change the shortlist size. Per-graph records, including the
-terminal decision, are saved to `refinement_diagnostics.csv` under `--output`.
-Diagnostics evaluate all exact differences even for the hybrid to measure
-regret and false stops. This evaluation is for quality analysis. Synchronized
-timing is pending.
-
-## 5. Run software tests
-
-```bash
 uv run --active --locked ruff check .
 uv run --active --locked pytest -q
 ```
 
-The software tests cover candidate masks, first-edit metrics, exact energy
-differences and refinement diagnostics. They use small tensors and require
-neither a dataset download nor a GPU.
+The first data run downloads the QM9 catalog through TorchMolecule. Cached
+data under `data/catalog` can be used with `HF_HUB_OFFLINE=1`.
+
+```bash
+# CPU pipeline check with 40 molecules and one epoch
+uv run --active --locked graph-ebt train --smoke --accelerator cpu \
+  --output artifacts/graph-ebt/cpu-smoke
+
+# Test the fully unrolled training loop on native MPS before a long run
+uv run --active --locked graph-ebt train --smoke --accelerator mps \
+  --output artifacts/graph-ebt/mps-smoke
+```
+
+## Run the experiment
+
+Edit `configs/qm9_link_prediction.yaml` for dataset size, corruption, model
+capacity and refinement hyperparameters. Use the same config for both models.
+
+```bash
+caffeinate -dimsu uv run --active --locked graph-ebt train \
+  --accelerator mps --output artifacts/graph-ebt/qm9
+
+caffeinate -dimsu uv run --active --locked graph-ebt train --kind baseline \
+  --accelerator mps --output artifacts/graph-ebt/baseline
+
+uv run --active --locked graph-ebt evaluate --accelerator mps \
+  --checkpoint artifacts/graph-ebt/qm9/selected.ckpt \
+  --output artifacts/graph-ebt/reevaluation
+
+uv run --active --locked graph-ebt plot --output artifacts/graph-ebt/qm9 \
+  --baseline-results artifacts/graph-ebt/baseline/trajectory.csv
+```
+
+Training selects the checkpoint with lowest validation BCE, runs Lightning
+test, and evaluates the selected checkpoint. Evaluation uses the configuration
+saved in the checkpoint. Each output folder contains the resolved YAML,
+hardware metadata, split sizes, step-level CSV and plots. Training adds
+Lightning's CSV logs, loss curves and checkpoints. Use a fresh output directory
+for each seed or setting. On Linux, select an appropriate locked Torch build
+with `uv sync --locked --extra cpu` or `--extra cuda`.
+
+For each of three test molecules, `molecule_N.png` is a compact overview,
+and `molecule_N_all_steps.png` shows the target, context and every refinement
+step from 0 to the largest inference budget.
+
+## What is measured
+
+- **Task.** Remove existing edges symmetrically. Keep atom identities fixed.
+  Drop hydrogens, bond types, coordinates and property labels. The padded
+  tensors admit only C, N, O and F. Molecules lacking an edge or a true
+  non-edge are excluded. Split molecules before corruption. Training corruption
+  is dynamic. Validation and test corruption are fixed per example.
+- **Model.** The energy is a learned compatibility scalar. The edge-aware
+  encoder receives observed bonds and a continuous candidate separately, uses
+  permutation-invariant pooling, and omits positional embeddings. GraphDiT's
+  installed transformer provides a diffusion-oriented interface. This project
+  uses a short dense attention implementation with ordinary matmul and
+  softmax so the differentiated attention path can be tested explicitly.
+- **Optimization.** Draw one Gaussian logit per unordered pair, decode through
+  sigmoid, and clamp observed edges, padding and diagonals. Unroll gradient
+  descent on the logits with `create_graph=True` during training. AdamW updates
+  the energy model from final masked BCE. Validation, test and inference use
+  `inference_mode=False` in Lightning and enable gradients locally for logits.
+  The baseline uses the same encoder architecture and a symmetric edge head.
+- **Metrics.** BCE, ROC-AUC, average precision, precision, recall and F1 are
+  computed over pooled unobserved upper-triangle pairs. ROC-AUC is blank if
+  the pooled targets contain a single class. Hits@5 counts whether any of the
+  five highest-scoring valid pairs is positive, averaged over graphs with a
+  hidden edge. Energy decrease is measured against the previous iteration.
+  One rollout per batch provides shared initialization across budgets, with
+  requested budgets flagged in the CSV. Timing is synchronized and indicative,
+  collected during diagnostics without a separate warmed benchmark.
+
+The prototype follows the original EBT principle of optimizing candidate
+predictions through a learned scalar energy. Its graph-specific adaptations
+are undirected logits, observed-edge constraints, and masked binary
+reconstruction BCE through a fully unrolled trajectory. The initial setting
+uses fixed step size and an unweighted outer objective. Energy decrease and
+link accuracy are distinct measurements. The original paper also studies
+replay, noise during optimization, and randomized inner-loop settings.
+Those are outside this first experiment.
+
+## Initial smoke result
+
+The one-epoch MPS check used 40 QM9 molecules split into 32 train, 4 validation
+and 4 test. Between steps 0 and 32, mean learned energy moved from -6.4834 to
+-6.4863, while BCE moved from 0.7966 to 0.8179 and average precision from
+0.0795 to 0.0776. This is a pipeline check on four held-out molecules. The
+10,000-molecule run is needed for an experimental comparison.
+
+## E1 diagnostics
+
+Training uses unweighted BCE on the final refinement step.
+`class_counts.json` reports eligible positive and negative pairs by split.
+`trajectory.csv` records per-step ranking, unweighted BCE, recovered edges,
+false positives and class-specific probabilities and gradients.
+Metrics use probability threshold 0.5 by default. The additional validation
+threshold is fitted at the training budget and frozen across test steps.
+Oracle top-K recall uses the true number of hidden edges as a diagnostic.
+
+References: [EBT paper](https://arxiv.org/abs/2507.02092),
+[official implementation](https://github.com/alexiglad/EBT),
+[TorchMolecule](https://github.com/liugangcode/torch-molecule).

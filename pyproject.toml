@@ -5,18 +5,15 @@ build-backend = "hatchling.build"
 [project]
 name = "graph-energy-refinement"
 version = "0.1.0"
-description = "Energy-consistent edit scores for discrete graph refinement"
+description = "Graph Energy-Based Transformer for molecular link prediction"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  "hydra-core>=1.3.2,<1.4",
   "lightning==2.6.1",
   "matplotlib>=3.9,<4",
-  "mlflow-skinny>=2.18,<4",
   "networkx>=3.4,<4",
   "numpy>=1.26,<3",
-  "omegaconf>=2.3,<3",
-  "pandas>=2.2,<3",
+  "pyyaml>=6,<7",
   "rdkit==2025.9.6",
   "scikit-learn>=1.5,<2",
   "torch>=2.5,<3; sys_platform == 'darwin'",
@@ -27,7 +24,6 @@ dependencies = [
 [project.optional-dependencies]
 cpu = ["torch>=2.5,<3; sys_platform == 'linux'"]
 cuda = ["torch>=2.5,<3; sys_platform == 'linux' and platform_machine == 'x86_64'"]
-tracking-server = ["mlflow>=3.18,<4"]
 
 [dependency-groups]
 dev = [
@@ -38,7 +34,7 @@ dev = [
 notebooks = ["jupyterlab>=4.3,<5"]
 
 [project.scripts]
-graph-energy = "graph_energy.cli:main"
+graph-ebt = "graph_energy.experiment:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/graph_energy"]

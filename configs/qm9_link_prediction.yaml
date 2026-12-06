@@ -1,0 +1,31 @@
+seed: 42
+data:
+  dataset: QM9
+  max_nodes: 9
+  remove_hydrogens: true
+  corruption_rate: 0.2
+  max_samples: 10000
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+  batch_size: 32
+  num_workers: 4
+  cache: data/catalog
+model:
+  hidden_dim: 64
+  num_layers: 2
+  num_heads: 4
+  dropout: 0.0
+refinement:
+  train_steps: 3
+  inference_steps: [0, 1, 2, 4, 8, 16, 32]
+  step_size: 1.0
+  init_std: 1.0
+training:
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  max_epochs: 50
+  precision: 32
+  gradient_clip_val: 1.0
+  accelerator: auto
+  devices: 1
