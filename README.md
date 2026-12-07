@@ -120,3 +120,11 @@ Oracle top-K recall uses the true number of hidden edges as a diagnostic.
 References: [EBT paper](https://arxiv.org/abs/2507.02092),
 [official implementation](https://github.com/alexiglad/EBT),
 [TorchMolecule](https://github.com/liugangcode/torch-molecule).
+
+## Joint structural Graph-EBT
+
+The optional joint encoder updates node, edge and global representations.
+See the [architecture and pilot guide](docs/joint_structural.md) for controlled
+variants, validation selection and Apple MPS commands. The
+[pilot notebook](notebooks/js_graph_ebt_pilot.ipynb) reads the recorded metrics,
+profiles and molecule examples.
