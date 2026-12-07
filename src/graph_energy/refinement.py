@@ -45,9 +45,11 @@ def refine(
     initial=None,
     capture=None,
     synchronize=None,
+    decoder=None,
+    timings=None,
 ):
     """Unroll during training. During inference detach after every update."""
-    candidate = Candidate(context, nodes)
+    candidate = Candidate(context, nodes) if decoder is None else decoder
     z = candidate.initialize(init_std) if initial is None else initial
     z = z.detach().requires_grad_(True)
     sync = synchronize or (lambda: None)
@@ -61,13 +63,24 @@ def refine(
             elapsed = perf_counter() - start
         if step == steps and not record:
             break
-        energy = model(x, context, candidate.adjacency(z), nodes)
+        adjacency = candidate.adjacency(z)
+        if timings is not None:
+            sync()
+            started = perf_counter()
+        energy = model(x, context, adjacency, nodes)
+        if timings is not None:
+            sync()
+            stop = perf_counter()
+            timings["energy_seconds"] += stop - started
         grad = torch.autograd.grad(energy.sum(), z, create_graph=training)[0]
+        if timings is not None:
+            sync()
+            timings["gradient_seconds"] += perf_counter() - stop
         if record:
             trajectory[step] = (
                 z.detach(),
                 energy.detach(),
-                grad.detach().norm(dim=1),
+                grad.detach().flatten(1).norm(dim=1),
                 elapsed,
                 grad.detach(),
             )
@@ -76,3 +89,32 @@ def refine(
             if not training:
                 z = z.detach().requires_grad_(True)
     return z if training else z.detach(), trajectory
+
+
+class CategoricalCandidate(Candidate):
+    """Fixed observed classes and one simplex per valid unordered pair."""
+
+    def __init__(self, context, nodes, observed, classes, prior=None):
+        super().__init__(context, nodes)
+        self.classes = classes
+        self.prior = prior
+        self.fixed = torch.nn.functional.one_hot(observed, classes).to(context.dtype)
+        self.fixed = self.fixed * self.context[..., None]
+
+    def adjacency(self, z):
+        return torch.where(self.unknown[..., None], z.softmax(-1)[:, self.index], self.fixed)
+
+    def initialize(self, std, generator=None):
+        noise = (
+            torch.randn(
+                (*self.mask.shape, self.classes), generator=generator, dtype=self.context.dtype
+            ).to(self.context.device)
+            * std
+        )
+        if self.prior is not None:
+            noise = noise + noise.new_tensor(self.prior).log()
+        return noise.masked_fill(~self.mask[..., None], 0)
+
+
+def existence_logits(logits):
+    return logits[..., 1:].logsumexp(-1) - logits[..., 0]
