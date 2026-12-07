@@ -128,3 +128,7 @@ See the [architecture and pilot guide](docs/joint_structural.md) for controlled
 variants, validation selection and Apple MPS commands. The
 [pilot notebook](notebooks/js_graph_ebt_pilot.ipynb) reads the recorded metrics,
 profiles and molecule examples.
+
+For the controlled comparison with the literature reference, use the
+[JS-Core and JS-Extended guide](docs/joint_core.md) and
+[reference pilot notebook](notebooks/js_reference_pilot.ipynb).

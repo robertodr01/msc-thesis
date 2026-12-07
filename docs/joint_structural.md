@@ -1,5 +1,10 @@
 # Joint Structural Graph Energy Transformer
 
+This document records the first, customized JS-Full prototype and its
+original measurements. It is the `joint_structural` configuration.
+The [JS-Core and JS-Extended comparison](joint_core.md) uses a separate
+reference-faithful Transformer and independent extension switches.
+
 This implementation starts from remote E1 commit
 `07ccbfe22d0a09fe9f6a2971c0f8253beab75016`. E1 uses dot-product attention
 with an additive bias from the context and candidate edges. When all node
