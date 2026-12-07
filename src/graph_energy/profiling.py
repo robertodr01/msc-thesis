@@ -6,7 +6,7 @@ from time import perf_counter
 import lightning.pytorch as pl
 import torch
 
-from graph_energy.refinement import Candidate
+from graph_energy.refinement import refine
 
 
 def allocated(manager):
@@ -93,23 +93,26 @@ def profile_inference(module, loader, manager, budgets, track_memory=True):
     samples = []
     for batch in loader:
         x, context, nodes = manager.move(tuple(batch[k] for k in ("x", "context", "nodes")))
-        z = Candidate(context, nodes).initialize(module.config["refinement"]["init_std"], rng)
-        samples.append((x, context, nodes, z))
+        observed = manager.move(batch["context_bonds"]) if module.typed else None
+        z = module.decoder(context, nodes, observed).initialize(
+            module.config["refinement"]["init_std"], rng
+        )
+        samples.append((x, context, nodes, z, observed))
         if len(samples) == 4:
             break
     profile = {}
     for step in budgets:
-        x, context, nodes, z = samples[0]
+        x, context, nodes, z, observed = samples[0]
         manager.synchronize()
         start = perf_counter()
-        module.predict_edges(x, context, nodes, initial=z, steps=step)
+        module.predict_edges(x, context, nodes, initial=z, steps=step, observed=observed)
         manager.synchronize()
         warmup = perf_counter() - start
         durations, memory = [], []
-        for x, context, nodes, z in samples:
+        for x, context, nodes, z, observed in samples:
             manager.synchronize()
             start = perf_counter()
-            module.predict_edges(x, context, nodes, initial=z, steps=step)
+            module.predict_edges(x, context, nodes, initial=z, steps=step, observed=observed)
             manager.synchronize()
             durations.append(perf_counter() - start)
             value = allocated(manager) if track_memory else None
@@ -127,5 +130,26 @@ def profile_inference(module, loader, manager, budgets, track_memory=True):
             "inner_gradients": step * len(samples),
             "direct_forwards": len(samples) if module.kind == "baseline" else 0,
             "max_sampled_allocated_bytes": max(memory, default=None),
+        }
+    if module.kind == "ebt" and max(budgets):
+        x, context, nodes, z, observed = samples[0]
+        step = max(budgets)
+        times = {"energy_seconds": 0.0, "gradient_seconds": 0.0}
+        refine(
+            module.energy(observed),
+            x,
+            context,
+            nodes,
+            step,
+            module.config["refinement"]["step_size"],
+            initial=z,
+            decoder=module.decoder(context, nodes, observed),
+            synchronize=manager.synchronize,
+            timings=times,
+        )
+        profile[step]["component_sample"] = times | {
+            "batch_size": len(x),
+            "steps": step,
+            "candidate_shape": list(z.shape),
         }
     return profile

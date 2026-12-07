@@ -47,3 +47,66 @@ def energy_anchors(model, x, context, nodes, candidate, target, trajectory):
         for scale, name, energies, errors in packed
         for i, (e, d) in enumerate(zip(energies, errors, strict=True))
     ]
+
+
+@torch.no_grad()
+def categorical_anchors(model, x, context, nodes, candidate, target, trajectory):
+    valid = candidate.mask
+    positive = target.gt(0) & valid
+    indexes = torch.arange(target.shape[-1], device=target.device)
+
+    def order(mask):
+        return (indexes + target.shape[-1] * (~mask).long()).argsort(-1)
+
+    counts = positive.sum(-1, keepdim=True)
+    # Move the existing bond categories to negatives first, preserving their histogram.
+    source = target.gather(1, order(positive))
+    priority = indexes + target.shape[-1] * (positive.long() + 2 * (~valid).long())
+    rank = priority.argsort(-1).argsort(-1)
+    incorrect = source.gather(1, rank).masked_fill((rank >= counts) | ~valid, 0)
+    clean = target.masked_fill(~valid, 0)
+    wrong = torch.where(clean > 0, clean.remainder(candidate.classes - 1) + 1, 0)
+    wrong_both = torch.where(incorrect > 0, incorrect.remainder(candidate.classes - 1) + 1, 0)
+    anchors = {
+        "target": clean,
+        "context": torch.zeros_like(target),
+        "incorrect": incorrect,
+        "wrong_types": wrong,
+        "wrong_topology_and_types": wrong_both,
+        "excessive": clean + ((~positive & valid) & (rank < counts)).long(),
+        "initial_binary": trajectory[0][0].argmax(-1),
+        "refined_binary": trajectory[max(trajectory)][0].argmax(-1),
+    }
+    rows = []
+
+    def record(scale, name, energy, labels):
+        binary = ((labels.gt(0) != positive) & valid).sum(-1)
+        categorical = ((labels != clean) & valid).sum(-1)
+        rows.extend(
+            {
+                "graph": i,
+                "scale": scale,
+                "candidate": name,
+                "energy": e,
+                "error": b,
+                "categorical_error": c,
+            }
+            for i, (e, b, c) in enumerate(
+                zip(
+                    energy.cpu().tolist(),
+                    binary.cpu().tolist(),
+                    categorical.cpu().tolist(),
+                    strict=True,
+                )
+            )
+        )
+
+    for margin in (1, 2, 4, 8):
+        for name, labels in anchors.items():
+            logits = torch.nn.functional.one_hot(labels, candidate.classes).to(x.dtype) * margin
+            energy = model(x, context, candidate.adjacency(logits), nodes)
+            record(margin, name, energy, labels)
+    for step, name in ((0, "initial"), (max(trajectory), "refined")):
+        z, e, *_ = trajectory[step]
+        record(0, name, e, z.argmax(-1))
+    return rows

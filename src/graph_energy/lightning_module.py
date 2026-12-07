@@ -1,12 +1,16 @@
 """Lightning orchestration for unrolled BCE and the feed-forward control."""
 
+from functools import partial
+
 import lightning.pytorch as pl
 import torch
 from sklearn.metrics import average_precision_score
 from torch.nn import functional as F
 
+from graph_energy.data import BOND_CLASSES
+from graph_energy.models.bond_completion import BondCompletion
 from graph_energy.models.selection import build_model
-from graph_energy.refinement import Candidate, refine
+from graph_energy.refinement import Candidate, CategoricalCandidate, existence_logits, refine
 
 
 class LinkPrediction(pl.LightningModule):
@@ -14,7 +18,32 @@ class LinkPrediction(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         self.config, self.kind = config, kind
-        self.model = build_model(config["model"], kind)
+        task = config.get("task", {})
+        self.typed = task.get("representation", "binary") == "bond_types"
+        self.categorical = task.get("prediction", "binary") == "categorical"
+        if task.get("representation", "binary") not in ("binary", "bond_types"):
+            raise ValueError("Unsupported context representation")
+        if task.get("prediction", "binary") not in ("binary", "categorical"):
+            raise ValueError("Unsupported prediction space")
+        if self.categorical and not self.typed:
+            raise ValueError("Categorical prediction needs observed bond classes")
+        self.classes = task.get("num_edge_classes", BOND_CLASSES)
+        prior = config.get("refinement", {}).get("class_prior")
+        strategy = config.get("refinement", {}).get("initialization", "gaussian")
+        if strategy not in ("gaussian", "training_prior") or (
+            strategy != "gaussian" and not self.categorical
+        ):
+            raise ValueError("Invalid candidate initialization for task")
+        if strategy == "training_prior" and (
+            prior is None or len(prior) != self.classes or min(prior) <= 0
+        ):
+            raise ValueError("A positive training-set prior is required for every class")
+        self.prior = prior if strategy == "training_prior" else None
+        self.model = (
+            BondCompletion(config["model"], self.classes, self.categorical, kind == "baseline")
+            if self.typed
+            else build_model(config["model"], kind)
+        )
         self.validation_rng = torch.Generator()
 
     def on_load_checkpoint(self, checkpoint):
@@ -37,50 +66,77 @@ class LinkPrediction(pl.LightningModule):
     def on_test_epoch_start(self):
         self.validation_rng.manual_seed(self.config["seed"] + 2)
 
-    def predict_edges(self, x, context, nodes, *, training=False, initial=None, steps=None):
-        candidate = Candidate(context, nodes)
+    def decoder(self, context, nodes, observed=None):
+        if self.typed and observed is None:
+            raise ValueError("Observed bond categories are required")
+        if self.categorical:
+            return CategoricalCandidate(context, nodes, observed, self.classes, self.prior)
+        return Candidate(context, nodes)
+
+    def energy(self, observed=None):
+        return partial(self.model, observed=observed) if self.typed else self.model
+
+    def binary_scores(self, logits):
+        return existence_logits(logits) if self.categorical else logits
+
+    def predict_edges(
+        self, x, context, nodes, *, observed=None, training=False, initial=None, steps=None
+    ):
+        candidate = self.decoder(context, nodes, observed)
         if self.kind == "baseline":
-            logits = self.model(x, context, nodes)[:, candidate.i, candidate.j]
-        else:
-            cfg = self.config["refinement"]
-            budget = cfg["train_steps"] if steps is None else steps
-            logits, _ = refine(
-                self.model,
-                x,
-                context,
-                nodes,
-                budget,
-                cfg["step_size"],
-                cfg["init_std"],
-                training=training,
-                initial=initial,
+            scores = (
+                self.model.direct_logits(x, context, nodes, observed)
+                if self.typed
+                else self.model(x, context, nodes)
             )
+            return scores[:, candidate.i, candidate.j]
+        cfg = self.config["refinement"]
+        budget = cfg["train_steps"] if steps is None else steps
+        logits, _ = refine(
+            self.energy(observed),
+            x,
+            context,
+            nodes,
+            budget,
+            cfg["step_size"],
+            cfg["init_std"],
+            training=training,
+            initial=initial,
+            decoder=candidate,
+        )
         return logits
 
     def loss(self, batch, training):
         x, context, nodes = (batch[key] for key in ("x", "context", "nodes"))
-        candidate = Candidate(context, nodes)
+        observed = batch.get("context_bonds")
+        candidate = self.decoder(context, nodes, observed)
         initial = batch.get("initial_logits")
         if initial is None and not training and self.kind != "baseline":
             initial = candidate.initialize(
                 self.config["refinement"]["init_std"], self.validation_rng
             )
-        logits = self.predict_edges(x, context, nodes, training=training, initial=initial)
+        logits = self.predict_edges(
+            x, context, nodes, observed=observed, training=training, initial=initial
+        )
         # Labels enter only the outer loss after refinement has produced logits.
         target = batch["target"][:, candidate.i, candidate.j]
-        loss = F.binary_cross_entropy_with_logits(
-            logits,
-            target,
-            reduction="none",
-        )
+        if self.categorical:
+            classes = batch["target_bonds"][:, candidate.i, candidate.j]
+            loss = F.cross_entropy(logits.transpose(1, 2), classes, reduction="none")
+        else:
+            loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
         mask = candidate.mask
         if not training and self._trainer is not None and self.trainer.validating:
-            self.validation_pairs.append((logits[mask].detach().cpu(), target[mask].cpu()))
+            scores = self.binary_scores(logits)
+            self.validation_pairs.append((scores[mask].detach().cpu(), target[mask].cpu()))
         return (loss * mask).sum() / mask.sum().clamp_min(1)
 
     def _step(self, batch, stage):
         loss = self.loss(batch, stage == "train")
-        self.log(f"{stage}_bce", loss, on_step=False, on_epoch=True, batch_size=len(batch["x"]))
+        objective = "ce" if self.categorical else "bce"
+        self.log(
+            f"{stage}_{objective}", loss, on_step=False, on_epoch=True, batch_size=len(batch["x"])
+        )
         return loss
 
     def training_step(self, batch, batch_idx):
@@ -95,8 +151,9 @@ class LinkPrediction(pl.LightningModule):
     def predict_step(self, batch, batch_idx):
         x, context, nodes = (batch[key] for key in ("x", "context", "nodes"))
         steps = max(self.config["refinement"]["inference_steps"])
-        return Candidate(context, nodes).adjacency(
-            self.predict_edges(x, context, nodes, steps=steps)
+        observed = batch.get("context_bonds")
+        return self.decoder(context, nodes, observed).adjacency(
+            self.predict_edges(x, context, nodes, observed=observed, steps=steps)
         )
 
     def configure_optimizers(self):

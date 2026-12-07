@@ -16,8 +16,10 @@ from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
 from sklearn.metrics import precision_recall_curve
 
-from graph_energy.data import MolecularDataModule
-from graph_energy.landscape import energy_anchors
+from graph_energy.bond_metrics import categorical_metrics
+from graph_energy.bond_plots import plot_bond_panels
+from graph_energy.data import BOND_CLASSES, MolecularDataModule, removal_count
+from graph_energy.landscape import categorical_anchors, energy_anchors
 from graph_energy.lightning_module import LinkPrediction
 from graph_energy.metrics import link_metrics
 from graph_energy.models.selection import VARIANTS, model_options
@@ -34,9 +36,12 @@ def validation_threshold(module, data, manager):
     scores, labels = [], []
     for batch in data.val_dataloader():
         x, context, nodes = manager.move(tuple(batch[k] for k in ("x", "context", "nodes")))
-        candidate = Candidate(context, nodes)
+        observed = manager.move(batch["context_bonds"]) if module.typed else None
+        candidate = module.decoder(context, nodes, observed)
         initial = candidate.initialize(module.config["refinement"]["init_std"], generator)
-        z = module.predict_edges(x, context, nodes, initial=initial)
+        z = module.binary_scores(
+            module.predict_edges(x, context, nodes, observed=observed, initial=initial)
+        )
         target = manager.move(batch["target"])[:, candidate.i, candidate.j]
         scores.append(z[candidate.mask].cpu().numpy())
         labels.append(target[candidate.mask].cpu().numpy())
@@ -72,6 +77,8 @@ def evaluate(module, data, manager, output, *, validation=False):
     generator = torch.Generator().manual_seed(config["seed"] + (1 if validation else 2))
     examples = []
     anchors = []
+    categorical_batches = {step: [] for step in samples}
+    category_details = {}
     offset = 0
     loader = data.val_dataloader() if validation else data.test_dataloader()
     profiling = config.get("profiling", {})
@@ -82,12 +89,13 @@ def evaluate(module, data, manager, output, *, validation=False):
         (output / "inference_profile.json").write_text(json.dumps({"budgets": profile}, indent=2))
     for batch in loader:
         x, context, nodes = manager.move(tuple(batch[k] for k in ("x", "context", "nodes")))
-        candidate = Candidate(context, nodes)
+        observed = manager.move(batch["context_bonds"]) if module.typed else None
+        candidate = module.decoder(context, nodes, observed)
         if module.kind == "ebt":
             initial = candidate.initialize(settings["init_std"], generator)
             maximum = max(budgets)
             _, trajectory = refine(
-                module.model,
+                module.energy(observed),
                 x,
                 context,
                 nodes,
@@ -96,18 +104,31 @@ def evaluate(module, data, manager, output, *, validation=False):
                 initial=initial,
                 capture=range(maximum + 1),
                 synchronize=manager.synchronize,
+                decoder=candidate,
             )
         else:
             manager.synchronize()
             start = perf_counter()
             with torch.no_grad():
-                z = module.predict_edges(x, context, nodes)
+                z = module.predict_edges(x, context, nodes, observed=observed)
             manager.synchronize()
             trajectory = {0: (z, None, None, perf_counter() - start, None)}
         target_tensor = manager.move(batch["target"])[:, candidate.i, candidate.j]
+        classes = (
+            manager.move(batch["target_bonds"])[:, candidate.i, candidate.j]
+            if module.categorical
+            else None
+        )
         if module.kind == "ebt" and not validation:
-            records = energy_anchors(
-                module.model, x, context, nodes, candidate, target_tensor, trajectory
+            anchor = categorical_anchors if module.categorical else energy_anchors
+            records = anchor(
+                module.energy(observed),
+                x,
+                context,
+                nodes,
+                candidate,
+                classes if module.categorical else target_tensor,
+                trajectory,
             )
             for record in records:
                 record["graph"] += offset
@@ -117,6 +138,13 @@ def evaluate(module, data, manager, output, *, validation=False):
         mask = candidate.mask.cpu().numpy()
         for step in samples:
             z, energy, norm, elapsed, grad = trajectory[step]
+            if module.categorical:
+                categorical_batches[step].append((z.cpu().numpy(), classes.cpu().numpy()))
+            z = module.binary_scores(z)
+            if module.categorical and grad is not None:
+                # Directional derivative for increasing all bond logits equally.
+                weights = trajectory[step][0][..., 1:].softmax(-1)
+                grad = (grad[..., 1:] * weights).sum(-1) - grad[..., 0]
             previous = trajectory[step - 1][1] if step else None
             decreases = (energy < previous) if previous is not None else None
             samples[step].append(
@@ -129,9 +157,23 @@ def evaluate(module, data, manager, output, *, validation=False):
                     decreases.cpu().numpy() if decreases is not None else None,
                     elapsed,
                     grad.cpu().numpy() if grad is not None else None,
-                    trajectory[step - 1][0].cpu().numpy() if step else None,
+                    module.binary_scores(trajectory[step - 1][0]).cpu().numpy() if step else None,
                 )
             )
+        if module.categorical and not validation and not examples:
+            shown = sorted({0, min(calibration_step, max(budgets)), max(budgets)})
+            decoded = {
+                step: candidate.adjacency(trajectory[step][0]).argmax(-1).cpu() for step in shown
+            }
+            for i in range(min(3, len(x))):
+                keep = batch["nodes"][i]
+                panels = {"Observed": batch["context_bonds"][i][keep][:, keep].numpy()}
+                panels.update(
+                    {f"Step {step}": a[i][keep][:, keep].numpy() for step, a in decoded.items()}
+                )
+                panels["Target"] = batch["target_bonds"][i][keep][:, keep].numpy()
+                types = batch["x"][i, keep].argmax(-1).tolist()
+                plot_bond_panels(types, panels, output / f"typed_molecule_{i}.png")
         if not examples:
             for index in range(min(3, len(x))):
                 examples.append(
@@ -140,7 +182,10 @@ def evaluate(module, data, manager, output, *, validation=False):
                         batch["context"][index].numpy(),
                         x[index, nodes[index]].argmax(-1).cpu().tolist(),
                         {
-                            step: candidate.adjacency(trajectory[step][0])[index].cpu().numpy()
+                            step: Candidate(context, nodes)
+                            .adjacency(module.binary_scores(trajectory[step][0]))[index]
+                            .cpu()
+                            .numpy()
                             for step in trajectory
                         },
                     )
@@ -154,6 +199,19 @@ def evaluate(module, data, manager, output, *, validation=False):
             *(np.concatenate(array) for array in (logits, targets, masks)),
             threshold=threshold,
         )
+        all_logits, all_targets, all_masks = (np.concatenate(a) for a in (logits, targets, masks))
+        row["exact_binary_recovery"] = float(
+            np.all(((all_logits >= 0) == all_targets) | ~all_masks, 1).mean()
+        )
+        if module.categorical:
+            packed, labels = (
+                np.concatenate(a) for a in zip(*categorical_batches[step], strict=True)
+            )
+            stats = categorical_metrics(packed, labels, all_masks)
+            category_details[step] = {
+                key: stats.pop(key) for key in ("classes", "confusion_matrix")
+            }
+            row.update(stats)
         if grads[0] is not None:
             gradient = np.concatenate(grads)
             labels, valid = np.concatenate(targets), np.concatenate(masks)
@@ -199,6 +257,8 @@ def evaluate(module, data, manager, output, *, validation=False):
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    if category_details:
+        (output / "categorical_metrics.json").write_text(json.dumps(category_details, indent=2))
     if anchors:
         with (output / "energy_reference.csv").open("w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(anchors[0]))
@@ -210,14 +270,7 @@ def evaluate(module, data, manager, output, *, validation=False):
                 name: np.array(
                     [r["energy"] for r in anchors if r["scale"] == scale and r["candidate"] == name]
                 )
-                for name in (
-                    "target",
-                    "context",
-                    "incorrect",
-                    "partial",
-                    "excessive",
-                    "refined_binary",
-                )
+                for name in sorted({r["candidate"] for r in anchors if r["scale"] == scale})
             }
             ordering[scale] = {
                 name: float(np.mean(groups["target"] < values))
@@ -245,6 +298,7 @@ def main():
     parser.add_argument("--variant", choices=VARIANTS)
     parser.add_argument("--validation-only", action="store_true")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--evaluation-manifest", type=Path)
     parser.add_argument("--max-samples", type=int)
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--epochs", type=int)
@@ -256,10 +310,14 @@ def main():
         return
     if args.command == "evaluate" and args.checkpoint is None:
         parser.error("evaluate requires --checkpoint")
+    if args.evaluation_manifest and (args.command != "evaluate" or args.validation_only):
+        parser.error("--evaluation-manifest is for held-out test evaluation")
     if args.command != "train" and (args.train_steps is not None or args.variant is not None):
         parser.error("--train-steps and --variant apply only to new training")
     if args.command == "train":
         config = yaml.safe_load(args.config.read_text())
+        if config["data"].get("evaluation_manifest"):
+            parser.error("Reserved cohorts are available only when evaluating a frozen checkpoint")
         if args.variant:
             config["model"].update(model_options(args.variant))
         if args.kind == "baseline":
@@ -304,12 +362,34 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "config.yaml").write_text(yaml.safe_dump(config))
     (args.output / "hardware.json").write_text(json.dumps(manager.metadata(), indent=2))
+    if config.get("task", {}).get("representation") == "bond_types":
+        config["data"]["typed_bonds"] = True
+    if args.evaluation_manifest:
+        config["data"]["evaluation_manifest"] = str(args.evaluation_manifest)
     data = MolecularDataModule(config["data"], config["seed"])
     data.setup()
     counts = {name: split.class_counts() for name, split in data.splits.items()}
     (args.output / "class_counts.json").write_text(json.dumps(counts, indent=2))
     if args.command == "train":
+        if config["data"].get("typed_bonds"):
+            counts_expected = np.zeros(BOND_CLASSES)
+            for _, target, nodes in data.splits["train"].graphs:
+                labels = target.triu(1)
+                bonds = np.bincount(labels[labels > 0].numpy(), minlength=BOND_CLASSES)
+                edges = bonds.sum()
+                size = int(nodes.sum())
+                counts_expected[0] += size * (size - 1) // 2 - edges
+                counts_expected[1:] += (
+                    bonds[1:] * removal_count(edges, data.splits["train"].rate) / edges
+                )
+            (args.output / "expected_training_class_counts.json").write_text(
+                json.dumps(counts_expected.tolist())
+            )
+            if config.get("task", {}).get("prediction") == "categorical":
+                prior = counts_expected + 1
+                refine_cfg["class_prior"] = (prior / prior.sum()).tolist()
         module = LinkPrediction(config, args.kind)
+        (args.output / "config.yaml").write_text(yaml.safe_dump(config))
     (args.output / "splits.json").write_text(
         json.dumps({name: len(split) for name, split in data.splits.items()}, indent=2)
     )
