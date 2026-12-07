@@ -132,3 +132,6 @@ profiles and molecule examples.
 For the controlled comparison with the literature reference, use the
 [JS-Core and JS-Extended guide](docs/joint_core.md) and
 [reference pilot notebook](notebooks/js_reference_pilot.ipynb).
+
+For typed binary and categorical molecular completion, see the
+[milestone guide](docs/molecular_completion.md) and its notebooks.
