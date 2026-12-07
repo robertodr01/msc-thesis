@@ -320,10 +320,10 @@ def main():
         "layers": options.get("num_layers", 2),
         "hidden_dim": options.get("hidden_dim", 64),
         "edge_hidden_dim": options.get("edge_hidden_dim", 32)
-        if options.get("encoder") == "joint_structural"
+        if options.get("encoder", "original") != "original"
         else 2,
         "global_hidden_dim": options.get("global_hidden_dim", 32)
-        if options.get("encoder") == "joint_structural"
+        if options.get("encoder", "original") != "original"
         else None,
         "heads": options.get("num_heads", 4),
     }
