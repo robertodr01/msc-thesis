@@ -2,9 +2,10 @@
 
 import lightning.pytorch as pl
 import torch
+from sklearn.metrics import average_precision_score
 from torch.nn import functional as F
 
-from graph_energy.models.transformer import DirectGraphTransformer, GraphEnergyTransformer
+from graph_energy.models.selection import build_model
 from graph_energy.refinement import Candidate, refine
 
 
@@ -13,8 +14,7 @@ class LinkPrediction(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         self.config, self.kind = config, kind
-        cls = GraphEnergyTransformer if kind == "ebt" else DirectGraphTransformer
-        self.model = cls(**config["model"])
+        self.model = build_model(config["model"], kind)
         self.validation_rng = torch.Generator()
 
     def on_load_checkpoint(self, checkpoint):
@@ -23,6 +23,16 @@ class LinkPrediction(pl.LightningModule):
 
     def on_validation_epoch_start(self):
         self.validation_rng.manual_seed(self.config["seed"] + 1)
+        self.validation_pairs = []
+
+    def on_validation_epoch_end(self):
+        if self.validation_pairs:
+            scores, labels = (
+                torch.cat(items).numpy() for items in zip(*self.validation_pairs, strict=True)
+            )
+            self.log(
+                "val_ap", float(average_precision_score(labels, scores)) if labels.any() else 0.0
+            )
 
     def on_test_epoch_start(self):
         self.validation_rng.manual_seed(self.config["seed"] + 2)
@@ -64,6 +74,8 @@ class LinkPrediction(pl.LightningModule):
             reduction="none",
         )
         mask = candidate.mask
+        if not training and self._trainer is not None and self.trainer.validating:
+            self.validation_pairs.append((logits[mask].detach().cpu(), target[mask].cpu()))
         return (loss * mask).sum() / mask.sum().clamp_min(1)
 
     def _step(self, batch, stage):

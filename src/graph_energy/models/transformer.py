@@ -5,7 +5,7 @@ from torch import nn
 
 
 class Block(nn.Module):
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim, heads, dropout, edge_aware_values=False):
         super().__init__()
         self.heads = heads
         self.qkv = nn.Linear(dim, 3 * dim)
@@ -15,6 +15,7 @@ class Block(nn.Module):
         self.norm2 = nn.LayerNorm(dim)
         self.ff = nn.Sequential(nn.Linear(dim, 2 * dim), nn.SiLU(), nn.Linear(2 * dim, dim))
         self.dropout = nn.Dropout(dropout)
+        self.edge_value = nn.Linear(2, dim, bias=False) if edge_aware_values else None
 
     def forward(self, h, edges, nodes):
         b, n, d = h.shape
@@ -23,19 +24,25 @@ class Block(nn.Module):
         logits = q @ k.transpose(-2, -1) / (d // self.heads) ** 0.5
         logits = logits + self.bias(edges).permute(0, 3, 1, 2)
         attention = logits.masked_fill(~nodes[:, None, None, :], -1e4).softmax(-1)
-        update = (attention @ v).transpose(1, 2).reshape(b, n, d)
+        update = attention @ v
+        if self.edge_value is not None:
+            values = self.edge_value(edges).reshape(b, n, n, self.heads, d // self.heads)
+            update = update + torch.einsum("bhij,bijhd->bhid", attention, values)
+        update = update.transpose(1, 2).reshape(b, n, d)
         h = h + self.dropout(self.out(update))
         return (h + self.dropout(self.ff(self.norm2(h)))) * nodes[..., None]
 
 
 class Encoder(nn.Module):
-    def __init__(self, hidden_dim=64, num_layers=2, num_heads=4, dropout=0.0):
+    def __init__(
+        self, hidden_dim=64, num_layers=2, num_heads=4, dropout=0.0, edge_aware_values=False
+    ):
         super().__init__()
         if hidden_dim % num_heads:
             raise ValueError("hidden_dim must be divisible by num_heads")
         self.embed = nn.Linear(4, hidden_dim)
         self.layers = nn.ModuleList(
-            Block(hidden_dim, num_heads, dropout) for _ in range(num_layers)
+            Block(hidden_dim, num_heads, dropout, edge_aware_values) for _ in range(num_layers)
         )
 
     def forward(self, x, context, candidate, nodes):
