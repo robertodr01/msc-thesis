@@ -1,4 +1,7 @@
-"""Molecule-level splits and masked dense batches for binary link prediction."""
+"""Molecule-level splits and masked dense batches for molecular completion."""
+
+import json
+from pathlib import Path
 
 import lightning.pytorch as pl
 import torch
@@ -6,9 +9,16 @@ from rdkit import Chem
 from torch.utils.data import DataLoader, Dataset
 
 ATOMS = (6, 7, 8, 9)
+BOND_TYPES = (
+    Chem.BondType.SINGLE,
+    Chem.BondType.DOUBLE,
+    Chem.BondType.TRIPLE,
+    Chem.BondType.AROMATIC,
+)
+BOND_CLASSES = len(BOND_TYPES) + 1
 
 
-def molecule_graph(smiles, max_nodes=9):
+def molecule_graph(smiles, max_nodes=9, *, typed=False):
     molecule = Chem.MolFromSmiles(smiles)
     if molecule is None:
         return None
@@ -22,10 +32,12 @@ def molecule_graph(smiles, max_nodes=9):
     x = torch.zeros(max_nodes, len(ATOMS))
     for i, number in enumerate(numbers):
         x[i, ATOMS.index(number)] = 1
-    target = torch.zeros(max_nodes, max_nodes)
+    target = torch.zeros(max_nodes, max_nodes, dtype=torch.long if typed else torch.float32)
     for bond in molecule.GetBonds():
         i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        target[i, j] = target[j, i] = 1
+        if typed and bond.GetBondType() not in BOND_TYPES:
+            raise ValueError(f"Unsupported bond category in {smiles}")
+        target[i, j] = target[j, i] = BOND_TYPES.index(bond.GetBondType()) + 1 if typed else 1
     return x, target, torch.arange(max_nodes) < n
 
 
@@ -60,7 +72,7 @@ class LinkDataset(Dataset):
         # Corruption changes the identities of missing edges, with fixed counts per molecule.
         for _, target, nodes in self.graphs:
             n = int(nodes.sum())
-            edges = int(target.sum()) // 2
+            edges = int(target.count_nonzero()) // 2
             positive += removal_count(edges, self.rate)
             negative += n * (n - 1) // 2 - edges
         return {"positive": positive, "negative": negative}
@@ -68,15 +80,25 @@ class LinkDataset(Dataset):
     def __getitem__(self, index):
         x, target, nodes = self.graphs[index]
         generator = None if self.seed is None else torch.Generator().manual_seed(self.seed + index)
-        context = corrupt(target, self.rate, generator)
-        return dict(
+        binary = target.ne(0).float()
+        context = corrupt(binary, self.rate, generator)
+        sample = dict(
             x=x,
-            target=target,
+            target=binary,
             context=context,
             nodes=nodes,
             observed_mask=context.bool(),
             prediction_mask=prediction_mask(context, nodes),
         )
+        if target.dtype == torch.long:
+            valid = nodes[:, None] & nodes[None, :] & ~torch.eye(len(nodes), dtype=torch.bool)
+            sample.update(
+                target_bonds=target,
+                target_bond_onehot=torch.nn.functional.one_hot(target, BOND_CLASSES)
+                * valid[..., None],
+                context_bonds=target.masked_fill(~context.bool(), 0),
+            )
+        return sample
 
 
 class MolecularDataModule(pl.LightningDataModule):
@@ -100,10 +122,14 @@ class MolecularDataModule(pl.LightningDataModule):
         smiles = sorted(set(source.data))
         order = torch.randperm(len(smiles), generator=torch.Generator().manual_seed(self.seed))
         graphs = []
+        used = set()
         for index in order.tolist():
-            graph = molecule_graph(smiles[index], cfg["max_nodes"])
+            graph = molecule_graph(
+                smiles[index], cfg["max_nodes"], typed=cfg.get("typed_bonds", False)
+            )
             if graph is not None:
                 graphs.append(graph)
+                used.add(smiles[index])
             if cfg["max_samples"] and len(graphs) >= cfg["max_samples"]:
                 break
         a = int(len(graphs) * ratios[0])
@@ -116,6 +142,22 @@ class MolecularDataModule(pl.LightningDataModule):
             "val": LinkDataset(graphs[a:b], rate, self.seed + 100_000),
             "test": LinkDataset(graphs[b:], rate, self.seed + 200_000),
         }
+        if manifest := cfg.get("evaluation_manifest"):
+            specification = json.loads(Path(manifest).read_text())
+            cohort = specification["smiles"]
+            if not cohort or len(set(cohort)) != len(cohort) or used.intersection(cohort):
+                raise ValueError(
+                    "Evaluation cohort must be nonempty, unique and unseen in this split"
+                )
+            reserved = [
+                molecule_graph(value, cfg["max_nodes"], typed=cfg.get("typed_bonds", False))
+                for value in cohort
+            ]
+            if any(graph is None for graph in reserved):
+                raise ValueError("Ineligible molecule in evaluation cohort")
+            self.splits["test"] = LinkDataset(
+                reserved, rate, specification.get("corruption_seed", 20_261_207)
+            )
 
     def _loader(self, split):
         return DataLoader(
