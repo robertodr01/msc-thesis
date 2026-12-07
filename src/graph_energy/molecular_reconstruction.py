@@ -16,6 +16,7 @@ from graph_energy.bond_plots import plot_bond_panels
 from graph_energy.data import ATOMS, BOND_TYPES, MolecularDataModule
 from graph_energy.lightning_module import LinkPrediction
 from graph_energy.metrics import link_metrics
+from graph_energy.profiling import allocated
 from graph_energy.refinement import existence_logits, refine
 from graph_energy.utils.device import DeviceManager
 
@@ -80,6 +81,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
     }
     chemistry_seconds = 0.0
     benchmark = {}
+    memory = {}
     graphs = batches = 0
     for batch in loader:
         remaining = limit - graphs
@@ -101,6 +103,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
         if batches == 0:
             for step in steps:
                 durations = []
+                allocation = []
                 for z in [initial[0], *initial]:
                     manager.synchronize()
                     start = perf_counter()
@@ -111,8 +114,11 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                         energy_model(x, context, decoder.adjacency(final), nodes)
                     manager.synchronize()
                     durations.append(perf_counter() - start)
+                    allocation.append(allocated(manager))
                 for m in restarts:
                     benchmark[step, m] = sum(durations[1 : m + 1]) / len(x)
+                    values = [value for value in allocation[1 : m + 1] if value is not None]
+                    memory[step, m] = max(values, default=None)
         for z in initial:
             _, trace = refine(
                 energy_model,
@@ -127,13 +133,18 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                 synchronize=manager.synchronize,
             )
             for step in steps:
-                logits, energy, *_ = trace[step]
+                logits, energy, gradient_norm, *_ = trace[step]
                 with torch.no_grad():
                     hard = torch.nn.functional.one_hot(logits.argmax(-1), decoder.classes)
                     relaxed = decoder.adjacency(hard.to(x.dtype) * 4)
                     matched_energy[step].append(energy_model(x, context, relaxed, nodes).cpu())
                 records[step].append(
-                    (logits.cpu(), energy.cpu(), decoder.adjacency(logits).argmax(-1).cpu())
+                    (
+                        logits.cpu(),
+                        energy.cpu(),
+                        decoder.adjacency(logits).argmax(-1).cpu(),
+                        gradient_norm.cpu(),
+                    )
                 )
         clock = perf_counter()
         target = batch["target_bonds"]
@@ -152,7 +163,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
             expected = target[idx, i, j].numpy()
             if graphs == 0 and idx == 0:
                 panels = {"Observed": observed_types, "Target": y}
-                for r, (_, energy, matrix) in enumerate(records[max(steps)][:4]):
+                for r, (_, energy, matrix, _) in enumerate(records[max(steps)][:4]):
                     bonds = matrix[idx][valid][:, valid].numpy()
                     smiles, connected, _ = molecule_result(atoms, bonds)
                     status = "connected" if smiles and connected else "invalid/disconnected"
@@ -160,7 +171,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                 example_panels = (batch["x"][idx, valid].argmax(-1).tolist(), panels)
             for step, candidates in records.items():
                 details = []
-                for restart, (_, energy, dense) in enumerate(candidates):
+                for restart, (_, energy, dense, gradient_norm) in enumerate(candidates):
                     bonds = dense[idx][valid][:, valid].numpy()
                     smiles, connected, failure = molecule_result(atoms, bonds)
                     preserve = bool(
@@ -172,6 +183,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                         "step": step,
                         "restart": restart,
                         "energy": float(energy[idx]),
+                        "gradient_norm": float(gradient_norm[idx]),
                         "matched_confidence_energy": float(matched_energy[step][restart][idx]),
                         "target_energy_at_margin_4": float(target_energy[idx]),
                         "categorical_errors": wrong,
@@ -284,8 +296,11 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                 "binary_bce": summary["bce"],
                 "categorical_accuracy": category["categorical_accuracy"],
                 "mean_distinct_valid_connected": float(np.mean(diversity)),
+                "mean_distinct_valid_connected_fraction": float(np.mean(diversity)) / m,
                 "mean_energy": float(np.mean([row["energy"] for row in details])),
+                "mean_gradient_norm": float(np.mean([row["gradient_norm"] for row in details])),
                 "profile_seconds_per_graph": benchmark[step, m],
+                "max_sampled_allocated_bytes": memory[step, m],
                 "energy_evaluations": (step + 1) * batches * m,
                 "gradient_evaluations": step * batches * m,
             }
@@ -335,8 +350,8 @@ def main():
         parser.error("Rates must be in [0, 1]")
     manager = DeviceManager({"accelerator": args.accelerator})
     module = manager.move(LinkPrediction.load_from_checkpoint(args.checkpoint, map_location="cpu"))
-    if not module.categorical or module.kind != "ebt":
-        parser.error("A categorical EBT checkpoint is required")
+    if not module.categorical or module.kind != "ebt" or module.classes != len(BOND_TYPES) + 1:
+        parser.error("A five-category QM9 EBT checkpoint is required")
     module.eval().requires_grad_(False)
     config = module.config
     if args.evaluation_manifest:

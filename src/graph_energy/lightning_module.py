@@ -28,6 +28,8 @@ class LinkPrediction(pl.LightningModule):
         if self.categorical and not self.typed:
             raise ValueError("Categorical prediction needs observed bond classes")
         self.classes = task.get("num_edge_classes", BOND_CLASSES)
+        if self.typed and self.classes < 2:
+            raise ValueError("Bond completion needs at least two categories")
         prior = config.get("refinement", {}).get("class_prior")
         strategy = config.get("refinement", {}).get("initialization", "gaussian")
         if strategy not in ("gaussian", "training_prior") or (

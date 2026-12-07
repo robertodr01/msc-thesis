@@ -3,9 +3,10 @@
 import argparse
 import csv
 import json
+import subprocess
 from math import isfinite
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, which
 from time import perf_counter
 
 import lightning.pytorch as pl
@@ -362,6 +363,24 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "config.yaml").write_text(yaml.safe_dump(config))
     (args.output / "hardware.json").write_text(json.dumps(manager.metadata(), indent=2))
+    revision = None
+    if which("git"):
+        revision = (
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+            ).stdout.strip()
+            or None
+        )
+    (args.output / "provenance.json").write_text(
+        json.dumps(
+            {
+                "git_revision": revision,
+                "source_checkpoint": str(args.checkpoint) if args.checkpoint else None,
+                "evaluation_split": "validation" if args.validation_only else "test",
+            },
+            indent=2,
+        )
+    )
     if config.get("task", {}).get("representation") == "bond_types":
         config["data"]["typed_bonds"] = True
     if args.evaluation_manifest:
@@ -387,7 +406,14 @@ def main():
             )
             if config.get("task", {}).get("prediction") == "categorical":
                 prior = counts_expected + 1
-                refine_cfg["class_prior"] = (prior / prior.sum()).tolist()
+                prior = prior / prior.sum()
+                if "no_bond_prior" in refine_cfg:
+                    empty = float(refine_cfg["no_bond_prior"])
+                    if not 0 < empty < 1:
+                        parser.error("refinement.no_bond_prior must lie strictly between 0 and 1")
+                    prior[1:] *= (1 - empty) / prior[1:].sum()
+                    prior[0] = empty
+                refine_cfg["class_prior"] = prior.tolist()
         module = LinkPrediction(config, args.kind)
         (args.output / "config.yaml").write_text(yaml.safe_dump(config))
     (args.output / "splits.json").write_text(
