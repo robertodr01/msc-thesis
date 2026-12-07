@@ -82,6 +82,7 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
     chemistry_seconds = 0.0
     benchmark = {}
     memory = {}
+    alternative_example = None
     graphs = batches = 0
     for batch in loader:
         remaining = limit - graphs
@@ -208,6 +209,15 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
                     }
                     details.append(row)
                     all_rows.append(row)
+                    if row["alternative"] and alternative_example is None:
+                        alternative_example = (
+                            batch["x"][idx, valid].argmax(-1).tolist(),
+                            {
+                                "Observed": observed_types,
+                                "Target": y,
+                                f"Valid alt., K={step}, energy={float(energy[idx]):.2f}": bonds,
+                            },
+                        )
                 for m in restarts:
                     prefix = details[:m]
                     diversity = len({r["smiles"] for r in prefix if r["valid_connected"]})
@@ -315,6 +325,8 @@ def evaluate(module, loader, manager, output, steps, restarts, limit, seed):
             writer.writeheader()
             writer.writerows(rows)
     plot_bond_panels(*example_panels, output / "restart_molecule.png")
+    if alternative_example is not None:
+        plot_bond_panels(*alternative_example, output / "alternative_molecule.png")
     (output / "evaluation_cost.json").write_text(
         json.dumps(
             {

@@ -143,7 +143,7 @@ def evaluate(module, data, manager, output, *, validation=False):
                 categorical_batches[step].append((z.cpu().numpy(), classes.cpu().numpy()))
             z = module.binary_scores(z)
             if module.categorical and grad is not None:
-                # Directional derivative for increasing all bond logits equally.
+                # Derivative along the gradient of the marginal existence logit.
                 weights = trajectory[step][0][..., 1:].softmax(-1)
                 grad = (grad[..., 1:] * weights).sum(-1) - grad[..., 0]
             previous = trajectory[step - 1][1] if step else None
