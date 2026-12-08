@@ -126,11 +126,8 @@ are exploratory for decisions made after viewing the old results.
 A final confirmatory study requires a prospectively frozen untouched
 cohort and selection protocol.
 
-Set `MOLECULAR_PILOT` to an artifact directory and open
-[M1](../notebooks/m1_bond_aware_binary.ipynb),
-[M2](../notebooks/m2_categorical_bond_completion.ipynb),
-[M3](../notebooks/m3_conditional_molecular_reconstruction.ipynb), or the
-[consolidated comparison](../notebooks/molecular_completion_comparison.ipynb).
+Open the [unified analysis notebook](../notebooks/graph_ebt_analysis.ipynb) for the molecular pilots.
+Set `GRAPH_EBT_ARTIFACTS` if artifacts are stored outside the repository.
 
 ## Prospective cohort and larger runs
 

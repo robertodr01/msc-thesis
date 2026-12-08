@@ -121,7 +121,7 @@ after the test rollout.
 ## Pilot results on Apple MPS
 
 The recorded run is `artifacts/graph-ebt/js-pilot-20261207-130816`.
-The [analysis notebook](../notebooks/js_graph_ebt_pilot.ipynb) reads its
+The [analysis notebook](../notebooks/graph_ebt_analysis.ipynb) reads its
 checkpoints' evaluation artifacts. The pilot has one seed and 100 test graphs.
 
 | Model | Parameters | Frozen inference budget | Validation AP | Test AP | Test BCE | Fit (s) | Inference (ms/graph) |

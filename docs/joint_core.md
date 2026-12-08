@@ -114,7 +114,7 @@ uses synchronized deployment calls, separate from landscape diagnostics.
 ## Measured pilot on Apple MPS
 
 The artifact root is `artifacts/graph-ebt/reference-pilot-20261207-133054`.
-The [analysis notebook](../notebooks/js_reference_pilot.ipynb) reads the same
+The [analysis notebook](../notebooks/graph_ebt_analysis.ipynb) reads the same
 raw curves, profile measurements and matched molecule examples. These
 are single-seed observations on 100 test graphs.
 

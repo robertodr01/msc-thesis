@@ -126,12 +126,11 @@ References: [EBT paper](https://arxiv.org/abs/2507.02092),
 The optional joint encoder updates node, edge and global representations.
 See the [architecture and pilot guide](docs/joint_structural.md) for controlled
 variants, validation selection and Apple MPS commands. The
-[pilot notebook](notebooks/js_graph_ebt_pilot.ipynb) reads the recorded metrics,
+[unified analysis notebook](notebooks/graph_ebt_analysis.ipynb) reads the recorded metrics,
 profiles and molecule examples.
 
 For the controlled comparison with the literature reference, use the
-[JS-Core and JS-Extended guide](docs/joint_core.md) and
-[reference pilot notebook](notebooks/js_reference_pilot.ipynb).
+[JS-Core and JS-Extended guide](docs/joint_core.md) and the reference comparison section in the unified analysis.
 
 For typed binary and categorical molecular completion, see the
-[milestone guide](docs/molecular_completion.md) and its notebooks.
+[milestone guide](docs/molecular_completion.md) and the molecular sections of the unified analysis.
