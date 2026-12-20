@@ -515,3 +515,31 @@ def plot_cohort(paths, output):
         ax.set(xlabel=key.capitalize(), ylabel="Molecules")
         ax.legend(frameon=False)
     save(fig, output / "dataset")
+
+
+def plot_completion(paths, output):
+    """Plot seed means and sample SD for completion and descent metrics."""
+    metrics = {
+        "mrr": "MRR per molecule",
+        "hits_at_1": "Hits@1 per molecule",
+        "exact_match": "Exact match",
+        "errors": "Mean bond errors",
+        "task_loss": "Mean task loss",
+        "energy_decrease_fraction": "Fraction with lower energy",
+        "gradient_task_cosine": "Update gradient / task gradient cosine",
+        "structural_task_cosine": "RWPE gradient / task gradient cosine",
+        "fewer_errors_given_energy_decrease": "Fewer errors given energy decrease",
+        "same_errors_given_energy_decrease": "Equal errors given energy decrease",
+        "more_errors_given_energy_decrease": "More errors given energy decrease",
+    }
+    runs = load_runs(paths)
+    if len({(meta.get("typed", False), meta["backend"]) for _, meta in runs}) != 1:
+        raise ValueError("Compare one bond representation and hardware backend at a time")
+    rows = []
+    for path, meta in runs:
+        identity = {k: meta[k] for k in ("variant", "walk_length", "seed", "backend")}
+        rows.extend(identity | row for row in read_csv(path / "completion.csv"))
+    write_csv(output / "completion_runs.csv", rows)
+    summary = aggregate(rows, ("variant", "walk_length", "backend", "step"))
+    write_csv(output / "completion_across_seeds.csv", summary)
+    curve_grid(summary, metrics, output / "completion")

@@ -17,7 +17,8 @@ from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
 from sklearn.metrics import precision_recall_curve
 
-from graph_ebt_rwpe.data import MolecularDataModule
+from graph_ebt_rwpe.completion import completion_report, exact_match_threshold, presence_logits
+from graph_ebt_rwpe.data import BOND_CLASSES, MolecularDataModule
 from graph_ebt_rwpe.diagnostics import (
     component_stats,
     decompose_gradient,
@@ -127,6 +128,100 @@ def benchmark(module, data, manager, budgets):
                 peaks[step] = max(peaks[step] or 0, peak)
 
     return elapsed, peaks
+
+
+def save_completion(output, arrays, threshold, step_size, max_step=None):
+    rows, graphs = completion_report(arrays, threshold, step_size, max_step)
+    write_csv(output / "completion.csv", rows)
+    write_csv(output / "completion_graphs.csv", graphs)
+    return rows
+
+
+@torch.no_grad()
+def evaluate_typed(module, data, manager, output):
+    module = manager.move(module).eval().requires_grad_(False)
+    settings = module.config["refinement"]
+    seed = module.config["seed"]
+
+    def batches(loader, seed_offset, steps):
+        rng = torch.Generator().manual_seed(seed + seed_offset)
+        for batch in loader:
+            x, context, nodes = model_inputs(batch, manager)
+            candidate = Candidate(context, nodes)
+            initial = candidate.initialize(settings["init_std"], rng)
+            _, history = refine(
+                module.model,
+                x,
+                context,
+                nodes,
+                steps,
+                settings["step_size"],
+                initial=initial,
+                capture=range(steps + 1),
+            )
+            target = manager.move(batch["target"])[:, candidate.i, candidate.j]
+            yield (x, context, nodes), candidate, target, history
+
+    train_steps = settings["train_steps"]
+    val = list(batches(data.val_dataloader(), 1, train_steps))
+    threshold = exact_match_threshold(
+        np.concatenate([history[train_steps][0].cpu().numpy() for _, _, _, history in val]),
+        np.concatenate([target.cpu().numpy() for _, _, target, _ in val]),
+        np.concatenate([c.mask.cpu().numpy() for _, c, _, _ in val]),
+    )
+    del val
+    write_json(
+        output / "threshold.json",
+        dict(
+            metric="validation_typed_exact_match",
+            step=train_steps,
+            presence_logit=threshold,
+        ),
+    )
+    arrays = {}
+    anchors = []
+    offset = 0
+    maximum = max(train_steps, *settings["inference_steps"])
+    for inputs, candidate, target, history in batches(data.test_dataloader(), 2, maximum):
+        x, context, nodes = inputs
+        target_logits = 8.0 * torch.nn.functional.one_hot(target, BOND_CLASSES) - 4.0
+        context_logits = (
+            8.0 * torch.nn.functional.one_hot(torch.zeros_like(target), BOND_CLASSES) - 4.0
+        )
+        clean_energy, context_energy = (
+            module.model(x, context, candidate.adjacency(probe), nodes).cpu().tolist()
+            for probe in (target_logits, context_logits)
+        )
+        anchors.extend(
+            dict(graph=offset + index, relaxed_target_energy=clean, relaxed_context_energy=observed)
+            for index, (clean, observed) in enumerate(
+                zip(clean_energy, context_energy, strict=True)
+            )
+        )
+        offset += len(x)
+        for step, (logits, energy, _, _, gradient) in history.items():
+            batch_arrays = dict(
+                logits=logits,
+                energy=energy,
+                gradient=gradient,
+                target=target,
+                mask=candidate.mask,
+            )
+            if module.model.encoder.mode in {"candidate", "hybrid"}:
+                parts = decompose_gradient(module.model, *inputs, candidate, logits)
+                batch_arrays.update(zip(("total", "direct", "structural"), parts, strict=True))
+            for key, tensor in batch_arrays.items():
+                arrays.setdefault(f"{key}_{step}", []).append(tensor.cpu().numpy())
+    packed = {key: np.concatenate(parts) for key, parts in arrays.items()}
+    rows = save_completion(output, packed, threshold, settings["step_size"])
+    for row in rows:
+        step = row["step"]
+        logits, target, mask = (packed[f"{key}_{step}"] for key in ("logits", "target", "mask"))
+        metrics = link_metrics(presence_logits(logits), target > 0, mask, threshold=threshold)
+        row.update(average_precision=metrics["average_precision"], roc_auc=metrics["roc_auc"])
+    write_csv(output / "trajectory.csv", rows)
+    write_csv(output / "energy_anchors.csv", anchors)
+    np.savez_compressed(output / "diagnostics.npz", **packed)
 
 
 @torch.no_grad()
@@ -271,6 +366,7 @@ def evaluate(module, data, manager, output):
     write_csv(output / "landscape.csv", landscapes)
     write_csv(output / "decomposition.csv", components)
     np.savez_compressed(output / "diagnostics.npz", **arrays_out)
+    save_completion(output, arrays_out, threshold, settings["step_size"])
     write_json(output / "examples.json", examples)
 
 
@@ -327,7 +423,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
         },
     )
     sizes = [
-        dict(split=name, nodes=int(nodes.sum()), bonds=int(target.sum()) // 2)
+        dict(split=name, nodes=int(nodes.sum()), bonds=int(target.count_nonzero()) // 2)
         for name, split in data.splits.items()
         for _, target, nodes in split.graphs
     ]
@@ -340,7 +436,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
         best = ModelCheckpoint(
             dirpath=output / "checkpoints",
             filename="best",
-            monitor="val_bce",
+            monitor=f"val_{module.loss_name}",
             mode="min",
         )
         trainer = pl.Trainer(
@@ -366,7 +462,8 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
         module = LinkPrediction.load_from_checkpoint(selected, map_location="cpu")
     else:
         copyfile(checkpoint, selected)
-    evaluate(module, data, manager, output)
+    evaluator = evaluate_typed if module.typed else evaluate
+    evaluator(module, data, manager, output)
     write_json(
         complete,
         dict(
@@ -375,6 +472,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
             training_peak_bytes=training_peak,
             parameters=sum(p.numel() for p in module.parameters()),
             backend=manager.accelerator,
+            typed=module.typed,
             variant=config["variant"],
             seed=config["seed"],
             walk_length=config["rwpe"]["walk_length"],
@@ -386,7 +484,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("train", "evaluate", "plot"))
+    parser.add_argument("command", choices=("train", "evaluate", "plot", "analyze-completion"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--variants", nargs="+", choices=VARIANTS)
@@ -396,14 +494,41 @@ def main():
     parser.add_argument("--runs", nargs="+", type=Path)
     parser.add_argument("--accelerator", choices=("auto", "cpu", "mps", "cuda"))
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--typed", action="store_true", help="Train on five bond classes and steps 0-3"
+    )
+    parser.add_argument("--max-step", type=int, help="Limit offline analysis to the given step")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    from graph_ebt_rwpe.plots import plot_cohort
+    from graph_ebt_rwpe.plots import plot_cohort, plot_completion
 
+    if args.command == "analyze-completion":
+        if not args.runs:
+            parser.error("analyze-completion requires --runs")
+        for path in args.runs:
+            config = yaml.safe_load((path / "config.yaml").read_text())
+            if (path / "threshold.json").exists():
+                cutoff = json.loads((path / "threshold.json").read_text())["presence_logit"]
+            else:
+                with (path / "trajectory.csv").open(newline="") as handle:
+                    cutoff = float(next(csv.DictReader(handle))["validation_logit_threshold"])
+            destination = args.output / path.name
+            destination.mkdir(parents=True, exist_ok=True)
+            write_json(destination / "run.json", json.loads((path / "run.json").read_text()))
+            with np.load(path / "diagnostics.npz") as arrays:
+                save_completion(
+                    destination, arrays, cutoff, config["refinement"]["step_size"], args.max_step
+                )
+        plot_completion([args.output / path.name for path in args.runs], args.output)
+        return
     if args.command == "plot":
         if not args.runs:
             parser.error("plot requires --runs")
-        plot_cohort(args.runs, args.output)
+        if any(json.loads((path / "run.json").read_text()).get("typed") for path in args.runs):
+            args.output.mkdir(parents=True, exist_ok=True)
+            plot_completion(args.runs, args.output)
+        else:
+            plot_cohort(args.runs, args.output)
         return
     if args.command == "evaluate":
         if not args.checkpoint:
@@ -422,6 +547,11 @@ def main():
         if path == DEFAULT_CONFIG and not path.exists():
             path = Path(__file__).with_name("qm9_rwpe.yaml")
         config = yaml.safe_load(path.read_text())
+        if args.typed:
+            config["data"]["typed"] = True
+            config["refinement"].update(train_steps=3, inference_steps=[0, 1, 2, 3])
+        if config["data"].get("typed") and "direct" in (args.variants or []):
+            parser.error("Typed completion requires an energy variant")
         rwpe = config.get("rwpe", {})
         default_variant = (
             "detached"
@@ -441,7 +571,10 @@ def main():
         ]
     for path in paths:
         print(path)
-    plot_cohort(paths, args.output / "figures")
+    if any(json.loads((path / "run.json").read_text()).get("typed") for path in paths):
+        plot_completion(paths, args.output)
+    else:
+        plot_cohort(paths, args.output / "figures")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import lightning.pytorch as pl
 import torch
 from torch.nn import functional as F
 
+from graph_ebt_rwpe.data import BOND_CLASSES
 from graph_ebt_rwpe.models.transformer import DirectGraphTransformer, GraphEnergyTransformer
 from graph_ebt_rwpe.refinement import Candidate, refine
 
@@ -14,7 +15,14 @@ class LinkPrediction(pl.LightningModule):
         self.save_hyperparameters()
         self.config, self.kind = config, kind
         cls = GraphEnergyTransformer if kind == "ebt" else DirectGraphTransformer
-        self.model = cls(**config["model"], rwpe=config.get("rwpe") if kind == "ebt" else None)
+        self.typed = config["data"].get("typed", False)
+        if self.typed and kind != "ebt":
+            raise ValueError("Typed completion requires an energy model")
+        model_kwargs = dict(config["model"])
+        if self.typed:
+            model_kwargs["edge_dim"] = 2 * BOND_CLASSES - 1
+        self.model = cls(**model_kwargs, rwpe=config.get("rwpe") if kind == "ebt" else None)
+        self.loss_name = "ce" if self.typed else "bce"
         self.training_rng = torch.Generator().manual_seed(config["seed"] + 3)
         self.validation_rng = torch.Generator()
 
@@ -60,17 +68,22 @@ class LinkPrediction(pl.LightningModule):
         logits = self.predict_edges(x, context, nodes, training=training, initial=initial)
         # Labels enter only the outer loss after refinement has produced logits.
         target = batch["target"][:, candidate.i, candidate.j]
-        loss = F.binary_cross_entropy_with_logits(
-            logits,
-            target,
-            reduction="none",
-        )
+        if self.typed:
+            loss = F.cross_entropy(logits.transpose(1, 2), target, reduction="none")
+        else:
+            loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
         mask = candidate.mask
         return (loss * mask).sum() / mask.sum().clamp_min(1)
 
     def _step(self, batch, stage):
         loss = self.loss(batch, stage == "train")
-        self.log(f"{stage}_bce", loss, on_step=False, on_epoch=True, batch_size=len(batch["x"]))
+        self.log(
+            f"{stage}_{self.loss_name}",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            batch_size=len(batch["x"]),
+        )
         return loss
 
     def training_step(self, batch, batch_idx):

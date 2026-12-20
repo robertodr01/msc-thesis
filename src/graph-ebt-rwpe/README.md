@@ -80,3 +80,30 @@ The architectural addition is the node embedding branch. Context RWPE is recompu
 Dense RWPE takes `O(B K N^3)` time per evaluation and up to `O(B K N^2)` saved intermediates for differentiation. Unrolled training retains the derivative graph across training steps. Gaussian initialization creates a dense weighted graph that can suppress node-to-node differences, and return probabilities can coincide for structurally symmetric nodes. The finite target-aligned probes approximate binary clean/observed graphs. Neither monotone energy nor a favorable gradient alone establishes better ranking.
 
 Training time is synchronized wall time for the fit, including validation. Inference timing uses independent budget runs and excludes data loading, transfer, initialization and diagnostics. CUDA peak memory is peak allocated tensor memory. The reference DeviceManager does not expose a peak on MPS or CPU. CPU smoke results cannot establish accelerator behavior, cross-device reproducibility or statistical gains.
+
+## Typed bond completion and energy alignment
+
+Use `--typed` to predict no bond, single, double, triple, or aromatic for each unknown unordered pair. The node inputs are fixed C/N/O/F identities. Observed bonds provide their types and stay fixed during refinement. This representation uses heavy atoms and bond types. Formal charge, stereochemistry, explicit hydrogen counts, and 3D geometry are outside the prediction target.
+
+The candidate carries five logits per pair and the outer objective is masked categorical cross-entropy. The encoder sees observed bond types and current candidate type probabilities. RWPE uses their connectivity, with candidate edge weights given by the sum of the four bond probabilities. The full-gradient and detached variants use the same numerical energy for identical weights and inputs.
+
+The typed profile trains with three updates and evaluates budgets 0 to 3. It selects the checkpoint by validation cross-entropy. It chooses the bond-presence cutoff to maximize typed exact match on validation at step 3 and freezes that cutoff across test budgets. Among the four bond types, the highest-scoring type is used when the presence score reaches the cutoff. The binary archives reuse their original validation F1 cutoff.
+
+- `completion.csv` reports per-molecule MRR and Hits@1 for the first missing bond, plus mean missing bonds, false additions, wrong types, and exact match with and without types. The ranking averages include molecules with a missing bond. Ties follow the stored unordered pair order.
+- `completion_graphs.csv` records energy, task loss, error counts, and step-to-step changes for each molecule. For a step with lower energy, the aggregate counts how often errors fall, hold, or rise. Each conditional fraction uses only the molecules with strictly lower numerical energy. A missing fraction denotes an empty denominator.
+- A positive dot product between the update gradient and the task gradient predicts a lower task loss to first order. The report compares this prediction with the observed change and tracks the alignment of the direct and RWPE gradient components on the same candidate. For numerical energy, the predicted change is the negative step size times the dot product between the numerical energy gradient and the gradient used in refinement. These two gradients can differ with detached RWPE. Spearman correlations measure agreement in observed energy and error changes within each run and step.
+- `energy_anchors.csv` gives a target-aligned probe and a relaxed observed-context probe for each typed test molecule. The designated class uses logit +4 and the remaining classes use -4 on the unknown pairs. Both probes preserve the observed bonds. They are computed after inference.
+
+```bash
+# Compare typed EBTs at the same three-step budget
+uv run --locked graph-ebt-rwpe train --typed --accelerator mps \
+  --variants none context candidate detached --seeds 42 43 44 \
+  --output artifacts/rwpe-typed-full
+
+# Recompute the same diagnostics from completed binary runs without training
+uv run --locked graph-ebt-rwpe analyze-completion \
+  --runs artifacts/rwpe-full/*/ --max-step 3 \
+  --output artifacts/rwpe-binary-completion
+```
+
+The offline command accepts completed run directories with `run.json` and `diagnostics.npz`. Omit `--max-step` to include the longer trajectories already recorded for the binary experiment.

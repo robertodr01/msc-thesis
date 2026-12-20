@@ -6,9 +6,16 @@ from rdkit import Chem
 from torch.utils.data import DataLoader, Dataset
 
 ATOMS = (6, 7, 8, 9)
+BOND_TYPES = (
+    Chem.BondType.SINGLE,
+    Chem.BondType.DOUBLE,
+    Chem.BondType.TRIPLE,
+    Chem.BondType.AROMATIC,
+)
+BOND_CLASSES = len(BOND_TYPES) + 1
 
 
-def molecule_graph(smiles, max_nodes=9):
+def molecule_graph(smiles, max_nodes=9, *, typed=False):
     molecule = Chem.MolFromSmiles(smiles)
     if molecule is None:
         return None
@@ -22,10 +29,13 @@ def molecule_graph(smiles, max_nodes=9):
     x = torch.zeros(max_nodes, len(ATOMS))
     for i, number in enumerate(numbers):
         x[i, ATOMS.index(number)] = 1
-    target = torch.zeros(max_nodes, max_nodes)
+    target = torch.zeros(max_nodes, max_nodes, dtype=torch.long if typed else torch.float32)
     for bond in molecule.GetBonds():
         i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        target[i, j] = target[j, i] = 1
+        kind = bond.GetBondType()
+        if typed and kind not in BOND_TYPES:
+            return None
+        target[i, j] = target[j, i] = BOND_TYPES.index(kind) + 1 if typed else 1
     return x, target, torch.arange(max_nodes) < n
 
 
@@ -62,7 +72,7 @@ class LinkDataset(Dataset):
         # Corruption changes the identities of missing edges, with fixed counts per molecule.
         for _, target, nodes in self.graphs:
             n = int(nodes.sum())
-            edges = int(target.sum()) // 2
+            edges = int(target.count_nonzero()) // 2
             positive += removal_count(edges, self.rate)
             negative += n * (n - 1) // 2 - edges
         return {"positive": positive, "negative": negative}
@@ -107,7 +117,7 @@ class MolecularDataModule(pl.LightningDataModule):
         order = torch.randperm(len(smiles), generator=torch.Generator().manual_seed(self.seed))
         graphs = []
         for index in order.tolist():
-            graph = molecule_graph(smiles[index], cfg["max_nodes"])
+            graph = molecule_graph(smiles[index], cfg["max_nodes"], typed=cfg.get("typed", False))
             if graph is not None:
                 graphs.append(graph)
             if cfg["max_samples"] and len(graphs) >= cfg["max_samples"]:

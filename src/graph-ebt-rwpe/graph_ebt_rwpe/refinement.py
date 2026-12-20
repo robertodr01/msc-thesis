@@ -4,7 +4,7 @@ from time import perf_counter
 
 import torch
 
-from graph_ebt_rwpe.data import prediction_mask
+from graph_ebt_rwpe.data import BOND_CLASSES, prediction_mask
 
 
 class Candidate:
@@ -12,7 +12,10 @@ class Candidate:
         n = context.shape[-1]
         valid = nodes[:, :, None] & nodes[:, None, :]
         visible = (context.bool() & valid).triu(diagonal=1)
-        self.context = (visible | visible.transpose(-1, -2)).to(context.dtype)
+        self.typed = not context.is_floating_point()
+        upper = torch.where(visible, context, 0) if self.typed else visible.to(context.dtype)
+        self.context = upper + upper.transpose(-1, -2)
+        self.valid = valid & ~torch.eye(n, dtype=torch.bool, device=context.device)
         self.i, self.j = torch.triu_indices(n, n, 1, device=context.device)
         mask = prediction_mask(self.context, nodes)
         self.mask = mask[:, self.i, self.j]
@@ -23,12 +26,20 @@ class Candidate:
         self.index[self.i, self.j] = self.index[self.j, self.i] = ids
 
     def adjacency(self, z):
+        if self.typed:
+            observed = torch.nn.functional.one_hot(self.context, BOND_CLASSES).to(z.dtype)
+            probabilities = z.softmax(-1)[:, self.index]
+            result = torch.where(self.unknown[..., None], probabilities, observed)
+            return result * self.valid[..., None]
         return torch.where(self.unknown, z.sigmoid()[:, self.index], self.context)
 
     def initialize(self, std, generator=None):
         # CPU generator makes initial draws reproducible across device types.
-        z = torch.randn(self.mask.shape, generator=generator, dtype=self.context.dtype)
-        return (z.to(self.context.device) * std).masked_fill(~self.mask, 0)
+        shape = (*self.mask.shape, BOND_CLASSES) if self.typed else self.mask.shape
+        mask = self.mask[..., None] if self.typed else self.mask
+        dtype = torch.float32 if self.typed else self.context.dtype
+        z = torch.randn(shape, generator=generator, dtype=dtype)
+        return (z.to(self.context.device) * std).masked_fill(~mask, 0)
 
 
 @torch.enable_grad()
@@ -67,7 +78,7 @@ def refine(
             trajectory[step] = (
                 z.detach(),
                 energy.detach(),
-                grad.detach().norm(dim=1),
+                grad.detach().flatten(1).norm(dim=1),
                 elapsed,
                 grad.detach(),
             )

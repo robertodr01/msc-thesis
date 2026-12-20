@@ -7,11 +7,11 @@ from graph_ebt_rwpe.models.rwpe import random_walk_pe
 
 
 class Block(nn.Module):
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim, heads, dropout, edge_dim=2):
         super().__init__()
         self.heads = heads
         self.qkv = nn.Linear(dim, 3 * dim)
-        self.bias = nn.Linear(2, heads, bias=False)
+        self.bias = nn.Linear(edge_dim, heads, bias=False)
         self.out = nn.Linear(dim, dim)
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
@@ -31,13 +31,15 @@ class Block(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, hidden_dim=64, num_layers=2, num_heads=4, dropout=0.0, *, rwpe=None):
+    def __init__(
+        self, hidden_dim=64, num_layers=2, num_heads=4, dropout=0.0, *, rwpe=None, edge_dim=2
+    ):
         super().__init__()
         if hidden_dim % num_heads:
             raise ValueError("hidden_dim must be divisible by num_heads")
         self.embed = nn.Linear(4, hidden_dim)
         self.layers = nn.ModuleList(
-            Block(hidden_dim, num_heads, dropout) for _ in range(num_layers)
+            Block(hidden_dim, num_heads, dropout, edge_dim) for _ in range(num_layers)
         )
 
         settings = rwpe or {}
@@ -66,7 +68,15 @@ class Encoder(nn.Module):
 
     def forward(self, x, context, candidate, nodes, *, detach_candidate=None):
         valid = nodes[:, :, None] & nodes[:, None, :]
-        edges = torch.stack((context, candidate), -1) * valid[..., None]
+        if candidate.ndim == 4:
+            # Context channels mark observed types. Candidate channels include no bond.
+            observed = torch.nn.functional.one_hot(context, candidate.shape[-1])[..., 1:]
+            edges = torch.cat((observed, candidate), dim=-1)
+            context = observed.sum(-1).to(candidate.dtype)
+            candidate = candidate[..., 1:].sum(-1)
+        else:
+            edges = torch.stack((context, candidate), -1)
+        edges = edges * valid[..., None]
         h = self.embed(x)
         if self.mode in {"context", "hybrid"}:
             h = h + self.rwpe_context(random_walk_pe(context, nodes, self.walk_length))
@@ -85,11 +95,11 @@ class Encoder(nn.Module):
 
 
 class GraphEnergyTransformer(nn.Module):
-    def __init__(self, hidden_dim=64, **kwargs):
+    def __init__(self, hidden_dim=64, *, edge_dim=2, **kwargs):
         super().__init__()
-        self.encoder = Encoder(hidden_dim, **kwargs)
+        self.encoder = Encoder(hidden_dim, edge_dim=edge_dim, **kwargs)
         self.head = nn.Sequential(
-            nn.Linear(2 * hidden_dim + 2, hidden_dim),
+            nn.Linear(2 * hidden_dim + edge_dim, hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, 1, bias=False),
         )
