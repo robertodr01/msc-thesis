@@ -35,9 +35,20 @@ notebooks = ["jupyterlab>=4.3,<5"]
 
 [project.scripts]
 graph-ebt = "graph_energy.experiment:main"
+graph-ebt-rwpe = "graph_ebt_rwpe.experiment:main"
+
+[tool.hatch.build]
+dev-mode-dirs = ["src", "src/graph-ebt-rwpe"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/graph_energy"]
+packages = ["src/graph_energy", "src/graph-ebt-rwpe/graph_ebt_rwpe"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src/graph_energy" = "graph_energy"
+"src/graph-ebt-rwpe/graph_ebt_rwpe" = "graph_ebt_rwpe"
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/graph-ebt-rwpe/configs/qm9_rwpe.yaml" = "graph_ebt_rwpe/qm9_rwpe.yaml"
 
 [tool.uv]
 default-groups = ["dev"]
@@ -62,7 +73,7 @@ torch = [
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers"
-testpaths = ["tests"]
+testpaths = ["tests", "src/graph-ebt-rwpe/tests"]
 markers = [
   "hardware: requires a physical accelerator",
   "integration: exercises multiple components",

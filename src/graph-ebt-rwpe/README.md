@@ -1,0 +1,82 @@
+# Graph-EBT with random-walk positional encoding
+
+This experiment asks whether explicitly encoding graph structure improves energy-guided link prediction on QM9, and whether the derivative through that structure improves edge updates. The sole architectural reference is `07ccbfe22d0a09fe9f6a2971c0f8253beab75016` (*build first draft of ebt for graphs for linking prediction problem on QM9*).
+
+## Model and controls
+
+For each nonnegative, weighted adjacency, remove self-loops and edges incident to padded nodes. Divide each row by `max(weighted_degree, eps)`, with default `eps=1e-8` and a floor at the dtype's smallest normal value. Zero-degree rows remain all zero, so isolated and padded nodes have zero return probabilities at every power. The encoding stacks the diagonal of each transition-matrix power from 1 to K. In particular, the first channel is zero because self-loops are excluded. The zero encoding may still pass through learned projection biases on valid nodes.
+
+The encoder adds a two-layer SiLU projection of each RWPE to the atom embedding, then applies the reference node mask. The reference attention blocks receive the same two edge channels, observed and candidate. The same nonlinear pairwise head sums energy over valid unordered pairs. Gaussian initialization, fixed observed bonds, sigmoid probabilities on packed unknown edges, gradient descent on temporary logits, training unroll, inference detachment and unweighted outer BCE retain the reference formulation.
+
+| CLI variant | YAML settings | Additional node input | Trainable parameters at K=8, H=64 |
+|---|---|---|---:|
+| `none` | `rwpe.mode: none` | Original atom embedding | 75,728 |
+| `context` | `rwpe.mode: context` | Observed graph returns | 80,464 |
+| `candidate` | `rwpe.mode: candidate, detach: false` | Current soft graph returns with full derivative | 80,464 |
+| `detached` | `rwpe.mode: candidate, detach: true` | Current soft graph returns with stopped input derivative | 80,464 |
+| `hybrid` | `rwpe.mode: hybrid, detach: false` | Separate observed and current soft graph projections | 85,200 |
+| `matched` | `rwpe.mode: matched` | Added MLP on the four atom channels | 80,484 |
+| `direct` | `--variants direct` | Reference feed-forward Transformer | 75,601 |
+
+The atom-only control uses width 68 at the primary setting, adding 4,756 parameters versus 4,736 for a single RWPE projection. Hybrid is a secondary comparison with two projections. The baseline-equivalence test loads the original implementation directly from Git and compares shared state, energy, logits and gradient at each captured step. The disabled encoder instantiates no additional parameters.
+
+The dynamic and detached models produce identical forward energies given identical weights and inputs. Detachment occurs before the trainable projection. Consequently, the detached model follows a **surrogate refinement gradient**. Its numerical energy still depends on the candidate's return probabilities and can increase along that surrogate trajectory.
+
+## Experimental protocol
+
+The default YAML retains the reference heavy-atom QM9 filters, deduplicated and sorted SMILES, molecule-level seeded split, bond deletion, model width and depth, optimizer and training schedule. The evaluation adds step 3 to the original budget list and captures every intermediate step. Separate seeded streams match shared weights, epoch-specific training corruptions, sample order and Gaussian draws across variants within each seed. Validation and test corruption and initialization retain the reference seed offsets. Model selection uses minimum validation BCE. The validation F1 threshold at the training budget stays fixed for every test budget. Standard precision, recall and F1 use the reference zero-logit threshold, and the CSV also lists calibrated values and predicted probabilities for true and false positives at the validation threshold.
+
+Only observed adjacency, valid nodes, original atom features and current candidate adjacency enter the model. The observed graph stays fixed. The target supplies outer BCE labels and evaluation labels, and is used to construct post-hoc diagnostic probes. Inference also accepts inputs without a target. All edge metrics and gradient sign statistics use only valid unknown upper-triangular pairs.
+
+## Running from the repository root
+
+Use Python 3.12 and the checked-in lockfile. On Linux, add the appropriate `--extra cpu` or `--extra cuda` to the uv invocation. The first run may download QM9 via TorchMolecule into `data/catalog`. With a populated cache, set `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1` for offline runs.
+
+```bash
+uv sync --locked
+uv run --locked ruff check src/graph-ebt-rwpe
+OMP_NUM_THREADS=1 uv run --locked pytest -q
+
+# Smoke experiment on 40 molecules, with one epoch and a smaller encoder
+OMP_NUM_THREADS=1 uv run --locked graph-ebt-rwpe train --smoke --accelerator cpu \
+  --variants none context candidate detached hybrid matched direct --output artifacts/rwpe-smoke
+
+# Primary experiment at K=8
+uv run --locked graph-ebt-rwpe train \
+  --variants none context candidate detached hybrid matched --seeds 42 43 44 \
+  --output artifacts/rwpe-full
+
+# Ablation, including cached K=8 runs if the primary experiment is already complete
+uv run --locked graph-ebt-rwpe train --variants context candidate \
+  --walk-lengths 2 4 8 16 --seeds 42 43 44 --output artifacts/rwpe-full
+
+# Re-evaluate one selected checkpoint
+uv run --locked graph-ebt-rwpe evaluate \
+  --checkpoint path/to/selected.ckpt --output artifacts/rwpe-eval
+
+# Regenerate plots from explicitly selected, comparable run directories
+uv run --locked graph-ebt-rwpe plot \
+  --runs path/to/run-a path/to/run-b --output artifacts/rwpe-comparison
+
+# Interactive notebook
+uv run --locked --group notebooks jupyter lab src/graph-ebt-rwpe/notebooks/graph_ebt_rwpe_analysis.ipynb
+```
+
+In the notebook select a smoke or full profile, variants, seeds, and backend. For existing checkpoints, supply a selected checkpoint or completed run directory in `CHECKPOINTS`. Train and evaluation runs are cached by configuration, backend metadata and implementation digest. Give each plot command one intended cohort. The paired comparisons assume that matching seeds identify matching splits. The notebook keeps primary and ablation figures in separate directories. Source notebook cells contain no precomputed outcomes.
+
+## Diagnostics and artifacts
+
+- `selected.ckpt`, `config.yaml`, `hardware.json`, `dataset.json`, `run.json` and Lightning CSV logs record the run and its checkpoint selection. `trajectory.csv` records metrics and cost at each requested budget, plus intermediate diagnostics. `graphs.csv` preserves graph-level statistics, and `diagnostics.npz` holds the packed masks, labels, logits, energy, gradient vectors and node return probabilities.
+- For a true missing edge the favorable gradient is negative, and for a non-edge it is positive. The absolute near-zero threshold is `1e-8`. Rates and magnitude summaries are computed separately by class. Raw signed values are retained for plotting and reanalysis.
+- Decomposition uses the same checkpoint in evaluation mode at the same candidate logits. It computes the total and candidate-RWPE-stopped derivatives, then subtracts the latter from the former. `decomposition.csv` records contribution norms, ratio, cosine, sign agreement, class-specific gradient statistics and correction/worsening rates. Rates use all unknown pairs per graph as their denominator. Undefined ratios and cosines are blank. For a detached checkpoint, the total is a post-hoc derivative of the numerical energy, whereas the direct term is the actual refinement gradient.
+- `landscape.csv` contains energy, AP and BCE for anchors, interpolation and single unknown-pair edits. Unknown target-aligned logits are +4 for true edges and -4 for true non-edges. The relaxed observed-context anchor uses -4 on all unknown pairs. Each intervention changes one eligible pair between -4 and +4 with others fixed at initialization. All these candidates go through the same candidate parameterization. Energy comparisons are meaningful within a checkpoint. Numerical scales can differ across checkpoints. Pearson correlations use per-graph AP/BCE and are undefined for constant series.
+- RWPE analyses compare observed, initial candidate, later candidate and clean-target encodings. Within-graph variance averages the per-walk node variance. Between-graph variance uses per-walk graph means. Encodings at the trained K are saved for every intermediate budget. RMSE compares valid nodes and channels, without reordering atom identities.
+- `examples.json` stores matched examples, soft candidates and validation-threshold reconstructions. The PDF and PNG figures cover learning curves, refinement, gradient decomposition, energy probes, RWPE, ablation, runtime, memory, parameters and qualitative reconstruction. Cohort tables preserve individual scores, across-seed sample SD and paired deltas against step 3 or the original EBT. Undefined statistics remain blank.
+
+## Scope and limitations
+
+The architectural addition is the node embedding branch. Context RWPE is recomputed from the same observed graph each time, so there is no stateful encoding cache. Engineering deviations from the reference are independent seeded training streams, checkpoint/metric artifacts, stand-alone comparison tooling, the extra evaluation budget, and a lightweight clone of the reference code. The optional smoke profile reduces dataset size, encoder width/depth and epochs for integration testing.
+
+Dense RWPE takes `O(B K N^3)` time per evaluation and up to `O(B K N^2)` saved intermediates for differentiation. Unrolled training retains the derivative graph across training steps. Gaussian initialization creates a dense weighted graph that can suppress node-to-node differences, and return probabilities can coincide for structurally symmetric nodes. The finite target-aligned probes approximate binary clean/observed graphs. Neither monotone energy nor a favorable gradient alone establishes better ranking.
+
+Training time is synchronized wall time for the fit, including validation. Inference timing uses independent budget runs and excludes data loading, transfer, initialization and diagnostics. CUDA peak memory is peak allocated tensor memory. The reference DeviceManager does not expose a peak on MPS or CPU. CPU smoke results cannot establish accelerator behavior, cross-device reproducibility or statistical gains.
