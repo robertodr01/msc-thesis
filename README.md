@@ -134,3 +134,10 @@ For the controlled comparison with the literature reference, use the
 
 For typed binary and categorical molecular completion, see the
 [milestone guide](docs/molecular_completion.md) and the molecular sections of the unified analysis.
+
+## Gradient matching for binary Graph-EBT
+
+The optional [gradient-matching package](src/graph_ebt_gm/README.md)
+adds TGM/RGM objectives with a matched reference encoder and inference loop.
+It includes separate [training](notebooks/graph-ebt-gm-training.ipynb) and
+[analysis](notebooks/graph-ebt-gm-analysis.ipynb) notebooks.

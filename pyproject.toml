@@ -37,7 +37,7 @@ notebooks = ["jupyterlab>=4.3,<5"]
 graph-ebt = "graph_energy.experiment:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/graph_energy"]
+packages = ["src/graph_energy", "src/graph_ebt_gm"]
 
 [tool.uv]
 default-groups = ["dev"]

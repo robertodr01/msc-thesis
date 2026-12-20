@@ -1,0 +1,43 @@
+seed: 42
+data:
+  dataset: QM9
+  max_nodes: 9
+  remove_hydrogens: true
+  corruption_rate: 0.2
+  max_samples: 1000
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+  batch_size: 32
+  num_workers: 0
+  cache: data/catalog
+model:
+  hidden_dim: 64
+  num_layers: 2
+  num_heads: 4
+  dropout: 0.0
+refinement:
+  train_steps: 3
+  inference_steps: [0, 1, 2, 3, 4, 8, 16, 32, 64, 128]
+  step_size: 1.0
+  init_std: 1.0
+training:
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  max_epochs: 20
+  precision: 32
+  gradient_clip_val: 1.0
+  accelerator: auto
+  devices: 1
+profiling:
+  enabled: true
+  track_memory: true
+gradient_matching:
+  gradient_matching_mode: residual
+  lambda_ebt: 1.0
+  lambda_gm: 0.1
+  target_logit_magnitude: 4.0
+  matching_reduction: class_balanced
+  state_sampling: [initial, interpolated]
+  freeze_prior: true
+  warmup_epochs: 0
