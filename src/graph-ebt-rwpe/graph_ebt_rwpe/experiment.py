@@ -375,7 +375,7 @@ class TrainingEpoch(pl.Callback):
         trainer.datamodule.splits["train"].epoch = trainer.current_epoch + 1
 
 
-def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
+def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progress_bar=False):
     """Run a configuration, or evaluate a selected checkpoint in a separate directory."""
     if checkpoint is not None:
         module = LinkPrediction.load_from_checkpoint(checkpoint, map_location="cpu")
@@ -431,6 +431,8 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
     selected = output / "selected.ckpt"
     training_time = training_peak = None
     if checkpoint is None:
+        if progress_bar:
+            print(f"Training {output.name} on {manager.accelerator}", flush=True)
         kind = "baseline" if config["variant"] == "direct" else "ebt"
         module = LinkPrediction(config, kind)
         best = ModelCheckpoint(
@@ -448,7 +450,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True):
             gradient_clip_val=settings["gradient_clip_val"],
             logger=CSVLogger(output, name="lightning"),
             callbacks=[best, TrainingEpoch()],
-            enable_progress_bar=False,
+            enable_progress_bar=progress_bar,
             enable_model_summary=False,
         )
         reset_peak(manager)
@@ -499,6 +501,7 @@ def main():
     )
     parser.add_argument("--max-step", type=int, help="Limit offline analysis to the given step")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--progress-bar", action="store_true", help="Show training progress")
     args = parser.parse_args()
     from graph_ebt_rwpe.plots import plot_cohort, plot_completion
 
@@ -564,6 +567,7 @@ def main():
                 args.output,
                 accelerator=args.accelerator,
                 reuse=not args.force,
+                progress_bar=args.progress_bar,
             )
             for variant in (args.variants or [default_variant])
             for seed in (args.seeds or [config["seed"]])
