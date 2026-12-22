@@ -168,9 +168,10 @@ def class_statistics(current, following, target, mask, cutoff, mode):
     return rows
 
 
-def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None):
+def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None, landscape=None):
     snapshots = {i: [] for i in range(max(STEPS) + 1)}
     target_rows, mask_rows, modulation = [], [], []
+    effective_alpha = {i: [] for i in snapshots} if landscape is not None else None
     rng = torch.Generator().manual_seed(seed + 1)
     for batch, (inputs, candidate, _, target) in enumerate(tqdm(records, desc="Frozen refinement")):
         spec = replace(module.spec, steps=max(STEPS), noise_eval=0, **(overrides or {}))
@@ -210,7 +211,7 @@ def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None):
                     for t in (state.logits, state.grad_logit, state.grad_probability, state.update)
                 )
             )
-            if step not in STEPS:
+            if step not in STEPS and effective_alpha is None:
                 continue
             nodes = inputs[-1].sum(-1)
             valid = (nodes * (nodes - 1) / 2).clamp_min(1)
@@ -219,6 +220,10 @@ def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None):
                 if spec.energy_temperature
                 else torch.ones_like(state.energy)
             )
+            if effective_alpha is not None:
+                effective_alpha[step].append((ratio * alpha).detach().cpu().numpy())
+            if step not in STEPS:
+                continue
             values = (
                 nodes,
                 valid,
@@ -261,6 +266,17 @@ def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None):
         step: tuple(np.concatenate(t) for t in zip(*parts, strict=True))
         for step, parts in snapshots.items()
     }
+    if landscape is not None:
+        from graph_ebt_aligned.landscape import landscape_rows
+
+        indices, weight, destination = landscape
+        scales = {step: np.concatenate(parts) for step, parts in effective_alpha.items()}
+        gain = norm.weight.detach().cpu().numpy() if norm is not None else None
+        destination.extend(
+            landscape_rows(
+                snapshots, target, mask, spec.mode, indices, weight, scales=scales, gain=gain
+            )
+        )
     active = {step: snapshots[step][0] for step in STEPS}
     stats = []
     for step in STEPS:

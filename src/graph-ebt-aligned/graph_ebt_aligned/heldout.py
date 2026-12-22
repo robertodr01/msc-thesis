@@ -1,6 +1,7 @@
 """Fit bond decoding on half of validation and evaluate on the other half."""
 
 import argparse
+import csv
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from graph_ebt_aligned.experiment import load_reference, materialize, provenance
 from graph_ebt_aligned.sparse import diagnose, oracle_topk, threshold_sweep
 from graph_ebt_aligned.training import load_aligned
 
-BUDGETS = (0.1, 0.25, 0.5, 1.0, 2.0)
+BUDGETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0)
 KEYS = ("positive", "correct", "wrong", "false", "errors", "exact", "connectivity_exact")
 
 
@@ -161,7 +162,8 @@ def analyze_model(name, stages, target, mask, cal, test, cutoff):
     # Freeze all operating points before looking at evaluation metrics.
     selected = max(fits, key=lambda step: (fits[step]["max_f1"]["f1"], -step))
     primary_cutoff = fits[selected]["max_f1"]["cutoff"]
-    selected_rules = {"max_f1": selected}
+    min_error_step = min(fits, key=lambda step: (fits[step]["min_errors"]["errors"], step))
+    selected_rules = {"max_f1": selected, "min_errors": min_error_step}
     for budget in BUDGETS:
         rule = f"fp_{budget:g}"
         selected_rules[rule] = max(fits, key=lambda step: (fits[step][rule]["recall"], -step))
@@ -198,6 +200,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split-seed", type=int, default=20261222)
     parser.add_argument("--bootstrap", type=int, default=5000)
+    parser.add_argument("--reference-split", type=Path)
+    parser.add_argument("--landscape", action="store_true")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     manager = DeviceManager({"accelerator": args.accelerator})
@@ -218,6 +222,15 @@ def main():
     if set(ids[i] for i in cal) & set(ids[i] for i in test):
         raise ValueError("Duplicate molecular representations across calibration and evaluation")
     cal_set = set(cal)
+    if args.reference_split:
+        with args.reference_split.open() as handle:
+            reference_rows = list(csv.DictReader(handle))
+        expected = {(int(r["graph"]), r["molecule_id"], r["subset"]) for r in reference_rows}
+        actual = {
+            (i, ids[i], "calibration" if i in cal_set else "evaluation") for i in range(len(target))
+        }
+        if actual != expected:
+            raise ValueError("Reconstructed split differs from the original split")
     write_csv(
         args.output / "split.csv",
         [
@@ -235,7 +248,7 @@ def main():
     )
     cutoff = -0.8816981315612793
     config_tables, curves, outcomes, ranks, primary, graph_rows, strata = [], [], [], [], [], [], []
-    selected_values, step3_values = {}, {}
+    selected_values, step3_values, dynamics_rows = {}, {}, []
     arguments = SimpleNamespace(
         ebt=args.ebt, direct=args.direct, aligned=args.b0, control_aligned=args.b2
     )
@@ -245,7 +258,25 @@ def main():
             model = manager.move(load_aligned(path)).eval().requires_grad_(False)
             if model.seed != args.seed or model.hparams.provenance["config"]["data"] != cfg:
                 raise ValueError("Checkpoint uses a different seed or data configuration")
-            stages, y, valid, _, _ = diagnose(records, model, args.seed, cutoff)
+            landscape = []
+            diagnostics = (
+                (test, model.optimization.get("positive_weight", 0.5), landscape)
+                if args.landscape
+                else None
+            )
+            stages, y, valid, _, modulation = diagnose(
+                records, model, args.seed, cutoff, landscape=diagnostics
+            )
+            if args.landscape:
+                test_ids = set(test)
+                for row in landscape:
+                    energies = [
+                        r["energy"]
+                        for r in modulation
+                        if r["step"] == row["step"] and r["graph"] in test_ids
+                    ]
+                    row["energy"] = float(np.mean(energies)) if energies else None
+                    dynamics_rows.append(dict(model=name, **row))
             np.testing.assert_array_equal(y, target)
             np.testing.assert_array_equal(valid, mask)
             if name == "B0":
@@ -327,6 +358,17 @@ def main():
         for rule, left in table["B0"].items()
         for row in bootstrap(left, table["B2"][rule], args.bootstrap, args.split_seed)
     ]
+    for model, rules in selected_values.items():
+        for rule, values in rules.items():
+            baseline = values.copy()
+            baseline[:, 1:4] = 0
+            baseline[:, 4] = baseline[:, 0]
+            baseline[:, 5:] = (baseline[:, 0] == 0)[:, None]
+            comparisons.extend(
+                dict(comparison=f"{model}_vs_no_bond", rule=rule, **row)
+                for row in bootstrap(baseline, values, args.bootstrap, args.split_seed)
+                if row["metric"] in {"errors", "exact", "connectivity_exact"}
+            )
     for name, rows in (
         ("calibration_thresholds", config_tables),
         ("calibration_curves", curves),
@@ -336,6 +378,7 @@ def main():
         ("graphs", graph_rows),
         ("strata", strata),
         ("bootstrap", comparisons),
+        ("landscape", dynamics_rows),
     ):
         write_csv(args.output / f"{name}.csv", rows)
     checks = provenance(arguments, manager, cfg)
@@ -352,6 +395,7 @@ def main():
             cohort_hash=cohort_hash,
             primary_rule="max_f1",
             fp_budgets=BUDGETS,
+            reference_split=str(args.reference_split) if args.reference_split else None,
             calibration_count=len(cal),
             evaluation_count=len(test),
             primary_selection="maximize calibration F1, break ties towards fewer steps",

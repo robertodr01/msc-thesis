@@ -295,3 +295,57 @@ uv run --locked python -m graph_ebt_aligned.heldout \
 uv run --locked ruff check src/graph-ebt-aligned
 uv run --locked pytest -q
 ```
+
+## Continuazione bilanciata da 10 a 50 epoche
+
+Il [report](BALANCED_EXTENSION.md) riporta i controlli sulla ripresa
+e i risultati. Le estensioni partono dai checkpoint originali di fine
+epoca 10 e scrivono in nuove directory. Lightning mostra la progress
+bar. L'opzione `--epochs` è il totale e non il numero di epoche da aggiungere.
+
+```bash
+EBT=artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt
+DIRECT=artifacts/rwpe-warm-start-s42/checkpoints/epoch=47-step=12000.ckpt
+OLD=artifacts/ebt-sparse-alignment
+OUT=artifacts/ebt-balanced-extended-reproduction
+SPLIT=artifacts/ebt-sparse-heldout-calibration/seed-20261222/split.csv
+
+for arm in B0 B2; do
+  caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 \
+    --sparse-arm "$arm" --accelerator mps --seed 42 --epochs 50 \
+    --ebt "$EBT" --cutoff -0.8816981315612793 \
+    --resume "$OLD/mac-10ep-$arm/checkpoints/last.ckpt" --output "$OUT/$arm" || break
+done
+
+for epoch in 10 15 20 30 40 50; do
+  if [ "$epoch" -eq 10 ]; then
+    B0="$OLD/mac-10ep-B0/checkpoints/last.ckpt"
+    B2="$OLD/mac-10ep-B2/checkpoints/last.ckpt"
+  else
+    tag="epoch=$((epoch - 1))-step=$((epoch * 250)).ckpt"
+    B0="$OUT/B0/checkpoints/$tag"
+    B2="$OUT/B2/checkpoints/$tag"
+  fi
+  caffeinate -i uv run --locked python -m graph_ebt_aligned.heldout \
+    --ebt "$EBT" --direct "$DIRECT" --b0 "$B0" --b2 "$B2" \
+    --accelerator cpu --reference-split "$SPLIT" --landscape \
+    --output "$OUT/evaluation/epoch-$epoch" || break
+done
+
+caffeinate -i uv run --locked python -m graph_ebt_aligned.extended \
+  --ebt "$EBT" --root "$OUT" --analysis "$OUT/evaluation" --earlier "$OLD" \
+  --split "$SPLIT" --output "$OUT/summary"
+
+uv run --locked ruff check src/graph-ebt-aligned
+uv run --locked pytest -q
+```
+
+Lo smoke CPU di ripresa si può riprodurre dal checkpoint B5 di fine
+prima epoca. Il confronto è con lo smoke CPU ininterrotto di due epoche.
+
+```bash
+uv run --locked graph-ebt-aligned train --s2 --profile A6 --sparse-arm B5 \
+  --accelerator cpu --smoke --ebt "$EBT" --cutoff -0.8816981315612793 \
+  --resume "$OLD/smoke-cpu/checkpoints/epoch=0-step=7.ckpt" \
+  --output "$OUT/resume-smoke-cpu"
+```
