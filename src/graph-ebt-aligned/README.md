@@ -80,3 +80,60 @@ Gaussian EBT reference and direct proposer when comparing or verifying.
 - `overfit.csv` includes pair accuracy, recall on masked true bonds, whole-graph exact match and the all-absent accuracy baseline. This is diagnostic training-set fit.
 - `verification.csv` compares probability and both energy selectors on the same eight proposals, plus the oracle. The oracle uses the labels only to score the available options. All energies score the same +4/−4 encoding for a given candidate.
 - `notebooks/ebt_alignment_analysis.ipynb` reads these files and reports missing experiments explicitly. The CE oracle is a diagnostic in the frozen sweep and should never participate in inference or validation model selection.
+
+## Does warm-start refinement collapse?
+
+Both arms start from the same pretrained typed dynamic EBT checkpoint by default
+(`--start-from original`). The earlier one-epoch warm pilot trained from seeded
+random weights. For a replication extended from that same epoch-zero
+initialization, use `--start-from pilot-seed` for both arms. One arm always
+starts its training refinement from the frozen direct proposer, the other from
+Gaussian logits. Both use the same three unrolled logit steps, alpha, masked CE,
+optimizer and training corruption sequence. The candidate itself, RWPE and
+the optimizer receive no new loss or constraints.
+
+```bash
+EBT=artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt
+DIRECT=artifacts/rwpe-warm-start-s42/checkpoints/epoch=47-step=12000.ckpt
+CUTOFF=-0.8816981315612793
+
+caffeinate -i uv run --locked python -m graph_ebt_aligned.collapse \
+  --ebt "$EBT" --direct "$DIRECT" --cutoff "$CUTOFF" \
+  --start-from original --arm both --epochs 50 --accelerator mps \
+  --output artifacts/ebt-alignment/collapse-s42
+```
+
+This launches the two FP32 runs sequentially with Lightning progress bars.
+Each run saves a full Lightning checkpoint and validation CSVs at epochs
+0, 1, 5, 10, 20, 30 and 50. Use a fresh output directory for each invocation.
+The two arms can also be launched separately using `--arm warm` and
+`--arm gaussian` with different output directories. For a CPU wiring check,
+add `--smoke --accelerator cpu` and choose a different output path.
+
+At every milestone both checkpoints are evaluated with both initializations.
+The primary comparison uses a common warm start. Its step zero is the
+frozen direct reference, while epoch zero is the energy model before
+fine-tuning. The Gaussian evaluation checks the behavior learned under the
+control's own training initialization. The `reference/` directory scores the
+untouched pretrained EBT and an oracle CE update, separately from the training
+arms, on both initializations. The oracle uses the labels only in this
+explicitly marked diagnostic and averages CE over unknown pairs per molecule.
+
+`*_summary.csv` contains aggregate reconstruction metrics, masked CE, initial
+and final energies, graph win/tie/loss counts, and the number of cases where
+errors rise despite lower energy. `*_graphs.csv` retains per-molecule values,
+including KL(p₀‖pₜ), raw logit drift, energetic-gradient and outgoing-update
+norms, cosine with the CE gradient, and corrected/ruined/changed counts from
+step zero and from the previous step. There is a gradient evaluation at
+step 3 but no outgoing update. In `*_strata.csv`, confidence is the maximum
+class probability of the frozen direct proposer (below 0.6, 0.6–0.9, or at
+least 0.9). Initial correctness is based on the step-zero decode of the
+trajectory being measured. Pair norms, KL, CE and corrections are averaged
+within each correctness/confidence stratum, with denominators recorded.
+
+The last section of the analysis notebook reads the completed milestones as
+they become available. Smaller updates with little probability drift and few
+changed pairs support the preservation hypothesis. Judge a correction benefit
+by the paired error and exact-match gains over the proposer, and compare the
+magnitudes to the original energy checkpoint on the very same initial logits.
+No test loader is used by this command.
