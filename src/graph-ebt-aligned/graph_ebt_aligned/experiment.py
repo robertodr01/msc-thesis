@@ -9,6 +9,7 @@ import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
 from shutil import copyfile
+from time import perf_counter
 
 import lightning.pytorch as pl
 import numpy as np
@@ -21,13 +22,21 @@ from graph_ebt_rwpe.utils.device import DeviceManager
 from graph_ebt_rwpe.warm_start import threshold
 from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, RandomSampler, Subset
 from tqdm.auto import tqdm
 
 from graph_ebt_aligned import OFFICIAL_COMMIT
-from graph_ebt_aligned.dynamics import PROFILES, TypedCandidate, initialize, refine, train_marginal
+from graph_ebt_aligned.dynamics import (
+    PROFILES,
+    S2_PROFILES,
+    TypedCandidate,
+    initialize,
+    refine,
+    train_marginal,
+)
 from graph_ebt_aligned.metrics import analyze
 from graph_ebt_aligned.training import AlignedModel, Indexed, load_aligned, overfit
+from graph_ebt_aligned.verification import gaussian_verification
 
 STEPS = (0, 1, 2, 3, 4, 8, 16, 32)
 ALPHAS = (0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10)
@@ -61,7 +70,7 @@ def provenance(args, manager, config):
         checkpoints={
             str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths if path
         },
-        device=manager.metadata(),
+        device=manager.metadata() | {"torch_version": str(torch.__version__)},
         config=config,
         arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     )
@@ -100,7 +109,7 @@ def collect(
     rng = torch.Generator().manual_seed(seed)
     states = {step: {} for step in budgets}
     all_contexts, all_nodes, all_targets = [], [], []
-    for inputs, candidate, proposal, target in records:
+    for inputs, candidate, proposal, target in tqdm(records, desc="Refinement"):
         # Keep initialization and inner noise streams separate across ablations.
         initial = initialize(
             candidate, rng, method=spec.initial, std=init_std, marginal=marginal, warm=proposal
@@ -251,18 +260,27 @@ def verify(args, records, base_network, aligned, cutoff):
 
 
 def fit(args, module, data, manager):
-    train_data = Indexed(data.splits["train"])
+    train_data = Indexed(data.splits["train"], fixed=getattr(args, "fixed_corruption", False))
     val_data = Indexed(data.splits["val"])
     generator = torch.Generator().manual_seed(args.seed + 4)
+    s2 = getattr(args, "s2", False)
+    sampler = RandomSampler(train_data, generator=generator) if s2 else None
     train = DataLoader(
         train_data,
         batch_size=data.cfg["batch_size"],
-        shuffle=True,
-        generator=generator,
+        shuffle=not s2,
+        sampler=sampler,
+        generator=torch.Generator().manual_seed(args.seed) if s2 else generator,
         num_workers=data.cfg["num_workers"],
     )
     val = DataLoader(val_data, batch_size=data.cfg["batch_size"])
-    checkpoint = ModelCheckpoint(dirpath=args.output / "checkpoints", monitor="val_ce", mode="min")
+    checkpoint = ModelCheckpoint(
+        dirpath=args.output / "checkpoints",
+        monitor="val_ce",
+        mode="min",
+        save_last=True,
+        save_top_k=-1 if getattr(args, "s2", False) else 1,
+    )
     trainer = pl.Trainer(
         accelerator=manager.accelerator,
         devices=1,
@@ -277,11 +295,22 @@ def fit(args, module, data, manager):
     )
 
     class AdvanceEpoch(pl.Callback):
+        def on_train_epoch_start(self, trainer, pl_module):
+            if getattr(args, "s2", False):
+                generator.manual_seed(args.seed + 4 + trainer.current_epoch)
+            train_data.dataset.epoch = trainer.current_epoch
+
         def on_train_epoch_end(self, trainer, pl_module):
             train_data.dataset.epoch = trainer.current_epoch + 1
 
     trainer.callbacks.append(AdvanceEpoch())
-    trainer.fit(module, train, val)
+    start = perf_counter()
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        trainer.fit(module, train, val, ckpt_path=getattr(args, "resume", None), weights_only=True)
+    write_json(
+        args.output / "training_cost.json",
+        dict(seconds=perf_counter() - start, optimizer_steps=trainer.global_step),
+    )
     copyfile(checkpoint.best_model_path, args.output / "selected.ckpt")
 
 
@@ -299,6 +328,12 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--profile", choices=PROFILES, default="A0")
+    parser.add_argument("--s2", action="store_true", help="Use the cumulative S2 ablations")
+    parser.add_argument("--fixed-corruption", action="store_true")
+    parser.add_argument("--fine-tune", action="store_true")
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--warmup-steps", type=int)
+    parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument(
@@ -316,21 +351,37 @@ def main():
     parser.add_argument("--cutoff", type=float)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--no-oracle", action="store_true")
+    parser.add_argument(
+        "--oracle-ce", action="store_true", help="Separate diagnostic CE trajectory"
+    )
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    if args.command in {"sweep", "overfit", "train"} and args.split != "val":
+    if (args.command in {"sweep", "overfit", "train"} or args.s2) and args.split != "val":
         parser.error("Use validation for development and sweeps")
     if args.command in {"evaluate", "verify"} and not args.aligned:
         parser.error("--aligned is required")
-    if args.command == "verify" and not args.direct:
+    if args.command == "verify" and not args.direct and not args.s2:
         parser.error("Shared proposal evaluation requires --direct")
     if args.epochs < 1 or args.iterations < 1 or (args.limit is not None and args.limit < 1):
         parser.error("Epochs, iterations and any sample limit must be positive")
-    args.budgets = sorted(set(args.budgets or (STEPS if args.command == "sweep" else (0, 1, 2, 3))))
+    args.budgets = sorted(
+        set(args.budgets or (STEPS if args.command == "sweep" or args.s2 else (0, 1, 2, 3)))
+    )
     if args.budgets[0] < 0:
         parser.error("Budgets must be nonnegative")
     overrides = json.loads(args.overrides)
-    spec = replace(PROFILES[args.profile], **overrides)
+    profiles = S2_PROFILES if args.s2 else PROFILES
+    if args.profile not in profiles:
+        parser.error("Unknown profile for the selected study")
+    spec = replace(profiles[args.profile], **overrides)
+    if args.warmup_steps is not None and args.warmup_steps < 0:
+        parser.error("Warmup must be nonnegative")
+    if args.resume and (args.command != "train" or args.fine_tune):
+        parser.error("Resume applies to training and is distinct from fine-tuning")
+    if args.s2 and args.output.exists() and not args.resume:
+        parser.error("Use a new S2 output directory or explicitly resume")
+    if args.s2 and args.command == "train" and args.cutoff is None:
+        parser.error("Pass the existing validation cutoff with --cutoff")
     if any(not np.isfinite(a) or a <= 0 for a in args.alphas):
         parser.error("Sweep alphas must be finite and positive")
     if args.cutoff is not None and not np.isfinite(args.cutoff):
@@ -347,7 +398,9 @@ def main():
     data_cfg = dict(config["data"], num_workers=0)
     if args.smoke:
         data_cfg.update(max_samples=64, batch_size=8)
-        args.epochs = 1
+        args.epochs = 2 if args.s2 else 1
+        if args.s2:
+            args.fixed_corruption = True
         args.iterations = 3
     data = MolecularDataModule(data_cfg, args.seed)
     data.setup()
@@ -362,8 +415,24 @@ def main():
     if cutoff is None:
         cutoff = threshold(direct, data, manager) if direct is not None else 0.0
     args.output.mkdir(parents=True, exist_ok=True)
-    info = provenance(args, manager, dict(data=data_cfg, dynamics=asdict(spec)))
-    write_json(args.output / "config.json", info)
+    info = provenance(
+        args,
+        manager,
+        dict(
+            data=data_cfg,
+            dynamics=asdict(spec),
+            cutoff=cutoff,
+            precision="32-true",
+            model=dict(config["model"], rwpe=config["rwpe"]),
+            optimizer=dict(config["training"], warmup_steps=args.warmup_steps),
+        ),
+    )
+    if args.s2:
+        print(f"FP32, seed {args.seed}, {len(data.splits['train'])} train graphs", flush=True)
+        if args.command == "train":
+            print(f"{args.profile}: {spec}", flush=True)
+    manifest = "resume_config.json" if args.resume else "config.json"
+    write_json(args.output / manifest, info)
     if args.command == "sweep":
         save_sweep(args, reference, data, direct, manager, cutoff, info)
         return
@@ -375,6 +444,8 @@ def main():
         if args.smoke and args.command == "overfit":
             model_cfg.update(hidden_dim=16, num_layers=1)
         training = dict(config["training"], init_std=config["refinement"]["init_std"])
+        if args.warmup_steps is not None:
+            training["warmup_steps"] = args.warmup_steps
         if args.command == "overfit":
             training["learning_rate"] = 0.003
         marginal = None
@@ -396,6 +467,27 @@ def main():
             result = overfit(module, data.splits["train"], manager, args.output, args.iterations)
             write_json(args.output / "run.json", info | {"final": result})
             return
+        if args.fine_tune:
+            module.network.load_state_dict(reference.model.state_dict())
+        if args.s2:
+            module.trace_path = args.output / (
+                "resume_trace.jsonl" if args.resume else "trace.jsonl"
+            )
+        if args.resume:
+            with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+                saved = torch.load(args.resume, map_location="cpu", weights_only=True)
+            saved_h = saved["hyper_parameters"]
+            previous = saved_h["provenance"]
+            if (
+                previous["config"]["data"] != data_cfg
+                or previous["arguments"].get("fixed_corruption", False) != args.fixed_corruption
+            ):
+                parser.error("Resume requires the original training cohort and corruption policy")
+            if args.warmup_steps is not None and previous["arguments"]["epochs"] != args.epochs:
+                parser.error("Resume with a scheduler requires the original planned epoch budget")
+            for key in ("model", "spec", "seed", "training"):
+                if saved_h[key] != module.hparams[key]:
+                    parser.error(f"Resume requires the original {key} configuration")
         fit(args, module, data, manager)
         checkpoint = args.output / "selected.ckpt"
     else:
@@ -404,6 +496,18 @@ def main():
     module.eval().requires_grad_(False)
     records = materialize(data, args.split, args.limit, manager, direct)
     if args.command == "verify":
+        if args.s2 and direct is None:
+            stats, graphs = gaussian_verification(
+                records, module, cutoff, args.seed + 500_000, module.spec.steps, args.stochastic
+            )
+            write_csv(args.output / "verification.csv", stats)
+            write_csv(args.output / "verification_graphs.csv", graphs)
+            write_json(
+                args.output / "run.json",
+                info
+                | {"summary": stats, "cutoff": cutoff, "checkpoint_dynamics": asdict(module.spec)},
+            )
+            return
         base_network = reference.model
         if args.control_aligned:
             base_network = manager.move(load_aligned(args.control_aligned, direct)).network
@@ -412,12 +516,15 @@ def main():
         write_json(args.output / "run.json", info | {"summary": stats, "cutoff": cutoff})
         return
     effective = replace(module.spec, **overrides) if args.command == "evaluate" else module.spec
+    if args.s2:
+        effective = replace(effective, noise_eval=effective.noise_eval if args.stochastic else 0)
     budgets = sorted(set(args.budgets) | {effective.steps})
     eval_spec = replace(effective, steps=max(budgets))
     eval_alpha = None if args.command == "evaluate" and "alpha" in overrides else module.alpha
     eval_norm = module.norm if eval_spec.norm_state else None
     if eval_spec.norm_state and eval_norm is None:
         parser.error("RMSNorm requires a checkpoint trained with norm_state")
+    start = perf_counter()
     metrics, per_graph = collect(
         records,
         module.network,
@@ -433,6 +540,27 @@ def main():
     )
     write_csv(args.output / "trajectory.csv", metrics)
     write_csv(args.output / "graphs.csv", per_graph)
+    if args.oracle_ce:
+        oracle_spec = replace(
+            PROFILES["A0"],
+            steps=max(budgets),
+            alpha=effective.alpha if eval_alpha is None else float(eval_alpha.detach().cpu()),
+            initial=effective.initial,
+        )
+        oracle_rows, oracle_graphs = collect(
+            records,
+            module.network,
+            oracle_spec,
+            budgets,
+            args.seed + 1,
+            cutoff,
+            module.network.encoder.walk_length,
+            oracle=True,
+            marginal=module.marginal,
+            init_std=module.optimization["init_std"],
+        )
+        write_csv(args.output / "oracle_ce_trajectory.csv", oracle_rows)
+        write_csv(args.output / "oracle_ce_graphs.csv", oracle_graphs)
     write_json(
         args.output / "run.json",
         info
@@ -440,6 +568,7 @@ def main():
             "cutoff": cutoff,
             "selected": str(checkpoint),
             "evaluation_dynamics": asdict(eval_spec),
+            "evaluation_seconds": perf_counter() - start,
         },
     )
 

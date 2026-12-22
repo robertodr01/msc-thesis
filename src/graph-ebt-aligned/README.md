@@ -137,3 +137,69 @@ changed pairs support the preservation hypothesis. Judge a correction benefit
 by the paired error and exact-match gains over the proposer, and compare the
 magnitudes to the original energy checkpoint on the very same initial logits.
 No test loader is used by this command.
+
+## Pilota System 2 su Mac
+
+L'opzione `--s2` seleziona la nuova griglia cumulativa mantenendo il significato
+dei profili precedenti senza l'opzione. L'[audit](EBT_S2_ALIGNMENT_AUDIT.md)
+documenta il confronto con l'implementazione NLP. Il
+[notebook](notebooks/ebt_s2_alignment_analysis.ipynb) legge gli artefatti salvati
+e genera PDF sotto `artifacts/ebt-s2-alignment/figures/`.
+
+```bash
+EBT=artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt
+DIRECT=artifacts/rwpe-warm-start-s42/checkpoints/epoch=47-step=12000.ckpt
+OUT=artifacts/ebt-s2-alignment
+CUTOFF=-0.8816981315612793
+
+# Smoke FP32 con due epoche e corruzione di training fissa.
+caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 \
+  --accelerator mps --smoke --ebt "$EBT" --cutoff "$CUTOFF" --output "$OUT/mac-smoke"
+
+# Pilota principale, due epoche su 10.000 molecole, seed 42.
+for profile in A0 A1 A2 A3 A4 A5 A6; do
+  caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile "$profile" \
+    --accelerator mps --seed 42 --epochs 2 --ebt "$EBT" --cutoff "$CUTOFF" \
+    --output "$OUT/mac-pilot-$profile" || break
+done
+
+# Valutazione stocastica e controllo oracle CE separato.
+caffeinate -i uv run --locked graph-ebt-aligned evaluate --s2 --stochastic --oracle-ce \
+  --accelerator mps --ebt "$EBT" --aligned "$OUT/mac-pilot-A6/selected.ckpt" \
+  --cutoff "$CUTOFF" --output "$OUT/mac-A6-stochastic"
+
+# Self-verification gaussiana con pool 1/2/4/8/16. Per A0 cambiare checkpoint e output.
+caffeinate -i uv run --locked graph-ebt-aligned verify --s2 --accelerator mps \
+  --ebt "$EBT" --aligned "$OUT/mac-pilot-A6/selected.ckpt" --cutoff "$CUTOFF" \
+  --output "$OUT/mac-A6-gaussian-verify"
+
+# Reranking del pool comune prodotto dal predittore diretto congelato.
+caffeinate -i uv run --locked graph-ebt-aligned verify --s2 --accelerator mps \
+  --ebt "$EBT" --direct "$DIRECT" --aligned "$OUT/mac-pilot-A6/selected.ckpt" \
+  --control-aligned "$OUT/mac-pilot-A0/selected.ckpt" --cutoff "$CUTOFF" \
+  --output "$OUT/mac-A6-direct-verify"
+
+# Diagnostica warm-start con backbone iniziale identico nel confronto di fine-tuning.
+caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A5 \
+  --fine-tune --set '{"initial":"warm"}' --direct "$DIRECT" --ebt "$EBT" \
+  --accelerator mps --epochs 2 --cutoff "$CUTOFF" --output "$OUT/mac-A5-warm"
+
+# Ripresa da ultimo checkpoint di fine epoca dopo un'interruzione.
+caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 \
+  --accelerator mps --seed 42 --epochs 2 --ebt "$EBT" --cutoff "$CUTOFF" \
+  --resume "$OUT/mac-pilot-A6/checkpoints/last.ckpt" --output "$OUT/mac-pilot-A6"
+
+uv run --locked ruff check src/graph-ebt-aligned
+uv run --locked pytest -q
+```
+
+Per confrontare il fine-tuning gaussiano a parità di punto di partenza, usare
+`--fine-tune` per tutti i profili e una directory dedicata. L'opzione
+`--warmup-steps N` attiva il warmup lineare e cosine decay fino al 10% del LR.
+Usare lo stesso budget pianificato e la stessa configurazione alla ripresa.
+Il confronto primario mantiene il LR fisso dei grafi. La validazione di
+training per A3–A6 usa il rumore configurato. La traiettoria post-training
+salvata dal comando `train` è deterministica salvo `--stochastic`. I candidati
+iniziali delle traiettorie sono appaiati per seed e molecola. I checkpoint e
+il log della corruzione, delle probabilità e delle metriche rimangono
+separati dagli studi warm-start precedenti.

@@ -1,6 +1,8 @@
 """Matched training and fixed-corruption overfit routines."""
 
+import json
 from dataclasses import asdict
+from math import cos, pi
 
 import lightning.pytorch as pl
 import torch
@@ -54,7 +56,17 @@ class AlignedModel(pl.LightningModule):
         self.norm = nn.RMSNorm(BOND_CLASSES) if spec.norm_state else None
         self.replay = Replay(spec.replay_capacity)
         self.train_rng = torch.Generator().manual_seed(seed + 3)
+        self.trace_path = None
         self.val_rng = torch.Generator().manual_seed(seed + 1)
+
+    def on_save_checkpoint(self, checkpoint):
+        checkpoint["aligned_train_rng"] = self.train_rng.get_state()
+        checkpoint["aligned_replay"] = self.replay.state_dict()
+
+    def on_load_checkpoint(self, checkpoint):
+        if "aligned_train_rng" in checkpoint:
+            self.train_rng.set_state(checkpoint["aligned_train_rng"].cpu())
+            self.replay.load_state_dict(checkpoint["aligned_replay"])
 
     def on_validation_epoch_start(self):
         self.val_rng.manual_seed(self.seed + 1)
@@ -82,6 +94,7 @@ class AlignedModel(pl.LightningModule):
             keys = self.replay.keys(batch["graph_id"], inputs, candidate.mask)
             initial, hits = self.replay.mix(keys, initial, self.spec.replay_probability, rng)
         updates = []
+        trace = [] if training and self.trace_path else None
         post, _ = refine(
             self.network,
             inputs,
@@ -92,9 +105,23 @@ class AlignedModel(pl.LightningModule):
             alpha=self.alpha,
             norm=self.norm,
             update_stats=updates if training else None,
+            trace=trace,
         )
         if use_replay:
             self.replay.add(keys, post[-1])
+        if trace is not None:
+            row = dict(
+                epoch=self.current_epoch,
+                batch=self.global_step,
+                graph_ids=batch["graph_id"].cpu().tolist(),
+                unknown_pairs=candidate.mask.sum(1).cpu().tolist(),
+                replay_attempts=self.replay.attempts,
+                replay_hits=hits,
+                replay_ages=self.replay.last_ages,
+                refinement=trace,
+            )
+            with self.trace_path.open("a") as out:
+                out.write(json.dumps(row) + "\n")
         target = batch["target"][:, candidate.i, candidate.j]
         mask = candidate.mask
 
@@ -121,6 +148,14 @@ class AlignedModel(pl.LightningModule):
             self.log(key, torch.stack(values).mean(), on_epoch=True, on_step=True, batch_size=size)
         return loss
 
+    def on_before_optimizer_step(self, optimizer):
+        if self.trace_path:
+            gradients = [p.grad.detach() for p in self.network.parameters() if p.grad is not None]
+            norm = torch.stack([g.norm() for g in gradients]).norm()
+            if not torch.isfinite(norm):
+                raise FloatingPointError("Nonfinite energy-network parameter gradient")
+            self.log("energy_network_gradient_norm", norm, on_step=True, on_epoch=True)
+
     def validation_step(self, batch, batch_idx):
         _, final, _, _, _ = self.objective(batch, False)
         self.log("val_ce", final, prog_bar=True, batch_size=len(batch["x"]))
@@ -137,7 +172,27 @@ class AlignedModel(pl.LightningModule):
             groups.append(
                 dict(params=[self.alpha], lr=base * self.spec.alpha_lr_multiplier, weight_decay=0.0)
             )
-        return torch.optim.AdamW(groups, lr=base, weight_decay=self.optimization["weight_decay"])
+        optimizer = torch.optim.AdamW(
+            groups, lr=base, weight_decay=self.optimization["weight_decay"]
+        )
+        warmup = self.optimization.get("warmup_steps")
+        if warmup is None:
+            return optimizer
+        total = self.trainer.estimated_stepping_batches
+
+        def schedule(step):
+            if step < warmup:
+                return (step + 1) / warmup
+            progress = min(1.0, (step - warmup) / max(1, total - warmup))
+            return 0.1 + 0.9 * (1 + cos(pi * progress)) / 2
+
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {
+                "scheduler": torch.optim.lr_scheduler.LambdaLR(optimizer, schedule),
+                "interval": "step",
+            },
+        }
 
 
 def load_aligned(path, proposer=None):

@@ -36,10 +36,14 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
         gz_norm = gz.flatten(1).norm(dim=1).numpy()
         gp_norm = gp.flatten(1).norm(dim=1).numpy()
         update_dot, update_cosine = alignment(-update.numpy(), task_gradient)
-        _, logit_cosine = alignment(gz.numpy(), task_gradient)
+        gradient_point = z + noise
+        _, local_task_gradient = graph_metrics(gradient_point.numpy(), target, mask, cutoff)
+        _, logit_cosine = alignment(gz.numpy(), local_task_gradient)
         # Ambient probability derivative aligned with CE evaluated at the same
         # normalized state treated as post-update logits, as in the official recurrence.
-        _, ambient_task_gradient = graph_metrics(p.numpy(), target, mask, cutoff)
+        _, ambient_task_gradient = graph_metrics(
+            gradient_point.softmax(-1).numpy(), target, mask, cutoff
+        )
         _, probability_cosine = alignment(gp.numpy(), ambient_task_gradient)
         edge_ratio = (gz.norm(dim=-1) / gp.norm(dim=-1).clamp_min(1e-12)).numpy()
         high = active.numpy() & (confidence.numpy() >= 0.9)
@@ -70,6 +74,39 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
         for cls in range(p.shape[-1]):
             values[f"prob_class_{cls}"] = (p[..., cls] * active).sum(1).numpy() / n
         predictions = np.where(presence_logits(z_np) >= cutoff, z_np[..., 1:].argmax(-1) + 1, 0)
+        missing_target = (target > 0) & mask
+        values["no_bond_baseline_errors"] = missing_target.sum(-1)
+        values["predicted_unknown_bonds"] = ((predictions > 0) & mask).sum(-1)
+        values["missing_bond_recall"] = _masked_ratio(predictions > 0, missing_target)
+        if previous is None:
+            initial_log_p = z.log_softmax(-1)
+            initial_confidence = confidence.numpy()
+            initial_prediction = predictions
+        valid_pairs = mask.sum(1).clip(min=1)
+        kl = (initial_log_p.exp() * (initial_log_p - z.log_softmax(-1))).sum(-1).clamp_min(0)
+        values["mean_kl"] = (kl.numpy() * mask).sum(1) / valid_pairs
+        values["changed_pairs"] = ((predictions != initial_prediction) & mask).sum(1)
+        values["corrected_pairs"] = (
+            (initial_prediction != target) & (predictions == target) & mask
+        ).sum(1)
+        values["spoiled_pairs"] = (
+            (initial_prediction == target) & (predictions != target) & mask
+        ).sum(1)
+        for label, subset in (
+            ("high_confidence", initial_confidence >= 0.9),
+            ("lower_confidence", initial_confidence < 0.9),
+        ):
+            for status, correct_at_start in (
+                ("initially_right", initial_prediction == target),
+                ("initially_wrong", initial_prediction != target),
+            ):
+                eligible = subset & correct_at_start & mask
+                for name, measure in (
+                    ("gradient", gz.norm(dim=-1).numpy()),
+                    ("update", update.norm(dim=-1).numpy()),
+                    ("accuracy", predictions == target),
+                ):
+                    values[f"{label}_{status}_{name}"] = _masked_ratio(measure, eligible)
         if previous is None:
             initially_wrong = (predictions != target) & mask
             values["initial_confidence"] = values["confidence"]

@@ -82,6 +82,19 @@ PROFILES = {
 PROFILES["A7"] = replace(PROFILES["A6"], initial="marginal")
 
 
+# Cumulative graph ablations. The full profile follows the checked-in NLP S2 shell script.
+S2_PROFILES = {"A0": Dynamics()}
+for name, changes in (
+    ("A1", {"alpha_factor": 2.0}),
+    ("A2", {"random_steps": (2, 4)}),
+    ("A3", {"noise_train": 3.0, "noise_eval": 3.0}),
+    ("A4", {"replay_probability": 0.5, "replay_capacity": 32768}),
+    ("A5", {"truncate": True, "norm_state": True, "energy_temperature": 9.0}),
+    ("A6", {"mode": "official_ebt_gradient"}),
+):
+    S2_PROFILES[name] = replace(list(S2_PROFILES.values())[-1], **changes)
+
+
 def draw(shape, rng, reference, *, normal=True):
     factory = torch.randn if normal else torch.rand
     return factory(shape, generator=rng, dtype=reference.dtype, device="cpu").to(reference.device)
@@ -145,6 +158,7 @@ def refine(
     capture=None,
     oracle_target=None,
     update_stats=None,
+    trace=None,
 ):
     """Oracle targets are allowed solely in the explicitly diagnostic path."""
     if oracle_target is not None and (training or spec.mode != "logit_gradient"):
@@ -202,16 +216,34 @@ def refine(
                 # CE over each molecule's valid unknown pairs, independently across the batch.
                 target = torch.nn.functional.one_hot(oracle_target, z.shape[-1]).to(z)
                 gradient = (p - target) * mask / mask.sum(1, keepdim=True).clamp_min(1)
-                next_z = z - scaled * gradient
+                origin = z
             elif spec.mode == "logit_gradient":
-                next_z = latent - scaled * gz
+                origin, gradient = latent, gz
             else:
-                next_z = p - scaled * gp
+                origin, gradient = p, gp
+            descent = scaled * gradient
+            next_z = origin - descent
             if norm is not None:
                 next_z = norm(next_z)
             next_z = torch.where(mask, next_z, z)
             update = next_z - z
             post.append(next_z)
+            if trace is not None:
+                trace.append(
+                    {
+                        "step": step,
+                        "higher_order": higher,
+                        "base_alpha": alpha.detach().expand_as(mask)[mask].cpu().tolist(),
+                        "effective_alpha": scaled.detach().expand_as(mask)[mask].cpu().tolist(),
+                        "energy_update_norm": (descent.detach() * mask)
+                        .flatten(1)
+                        .norm(dim=1)
+                        .cpu()
+                        .tolist(),
+                        "noise_norm": noise.detach().flatten(1).norm(dim=1).cpu().tolist(),
+                        "actual_update_norm": update.detach().flatten(1).norm(dim=1).cpu().tolist(),
+                    }
+                )
             if update_stats is not None:
                 update_stats.append(
                     (
@@ -236,6 +268,18 @@ class Replay:
     def __init__(self, capacity):
         self.items = OrderedDict()
         self.capacity = capacity
+        self.clock = 0
+        self.inserted = {}
+        self.last_ages = []
+        self.attempts = 0
+
+    def state_dict(self):
+        return dict(items=self.items, inserted=self.inserted, clock=self.clock)
+
+    def load_state_dict(self, state):
+        self.items = OrderedDict((key, value.cpu()) for key, value in state["items"].items())
+        self.inserted = state["inserted"]
+        self.clock = state["clock"]
 
     @staticmethod
     def keys(ids, inputs, mask):
@@ -245,16 +289,22 @@ class Replay:
     def mix(self, keys, fresh, chance, rng):
         chosen = torch.rand(len(keys), generator=rng) < chance
         hits = 0
+        self.attempts = int(chosen.sum())
+        self.last_ages = []
         z = fresh.clone()
         for i, key in enumerate(keys):
             if chosen[i] and key in self.items:
                 z[i] = self.items[key].to(z)
                 hits += 1
+                self.last_ages.append(self.clock - self.inserted[key])
         return z, hits
 
     def add(self, keys, final):
+        self.clock += 1
         for key, state in zip(keys, final.detach().cpu(), strict=True):
             self.items[key] = state.clone()
+            self.inserted[key] = self.clock
             self.items.move_to_end(key)
             if len(self.items) > self.capacity:
-                self.items.popitem(last=False)
+                old, _ = self.items.popitem(last=False)
+                del self.inserted[old]
