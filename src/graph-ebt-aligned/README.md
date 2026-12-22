@@ -272,3 +272,26 @@ rimane disponibile passando `--profile A5`. Il peso positivo è 0,5 e il
 peso del tipo 1.0 salvo `--positive-weight` e `--type-weight`.
 La modalità `--oracles` salva due controlli con target in sottocartelle
 dedicate. Le soglie fit sulla validation restano esplorative.
+
+## Calibrazione su una metà separata della validation
+
+Il [report](HELDOUT_CALIBRATION.md) documenta soglie, budget, confronto con
+il predittore diretto e limiti della separazione 500/500. Il comando
+ricalcola gli score dai checkpoint congelati, con progress bar, senza
+avviare training o valutare il test set.
+
+```bash
+EBT=artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt
+DIRECT=artifacts/rwpe-warm-start-s42/checkpoints/epoch=47-step=12000.ckpt
+SPARSE=artifacts/ebt-sparse-alignment
+
+uv run --locked python -m graph_ebt_aligned.heldout \
+  --ebt "$EBT" --direct "$DIRECT" \
+  --b0 "$SPARSE/mac-10ep-B0/checkpoints/last.ckpt" \
+  --b2 "$SPARSE/mac-10ep-B2/checkpoints/last.ckpt" \
+  --accelerator cpu --seed 42 --split-seed 20261222 --bootstrap 5000 \
+  --output artifacts/ebt-sparse-heldout-calibration/reproduction
+
+uv run --locked ruff check src/graph-ebt-aligned
+uv run --locked pytest -q
+```

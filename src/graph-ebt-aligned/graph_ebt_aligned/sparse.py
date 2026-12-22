@@ -19,7 +19,7 @@ from graph_ebt_aligned.experiment import STEPS, load_reference, materialize, pro
 from graph_ebt_aligned.training import load_aligned
 
 
-def threshold_sweep(logits, target, mask, cutoff):
+def threshold_sweep(logits, target, mask, cutoff, *, fp_budgets=()):
     """Use all observed scores to select optima, saving a compact quantile curve."""
     scores = presence_logits(logits)
     types = predicted_types(logits)
@@ -62,6 +62,12 @@ def threshold_sweep(logits, target, mask, cutoff):
         "max_f1": len(thresholds) - 1 - np.argmax(f1[::-1]),
         "max_exact": len(thresholds) - 1 - np.argmax(typed[::-1]),
     }
+    if fp_budgets:
+        chosen["min_connectivity_errors"] = len(thresholds) - 1 - np.argmin((missing + fp)[::-1])
+        for budget in fp_budgets:
+            eligible = np.flatnonzero(fp <= budget * len(target))
+            # On ties, a higher cutoff predicts fewer bonds and fewer false positives.
+            chosen[f"fp_{budget:g}"] = eligible[-1 - np.argmax(tp[eligible[::-1]])]
     curve = set(np.searchsorted(thresholds, np.quantile(active, np.linspace(0, 1, 201))))
     curve.add(len(thresholds) - 1)
 
