@@ -8,6 +8,8 @@ import torch
 from graph_ebt_rwpe.data import BOND_CLASSES, prediction_mask
 from graph_ebt_rwpe.refinement import Candidate
 
+from graph_ebt_aligned.objectives import group_weights
+
 
 @dataclass(frozen=True)
 class Dynamics:
@@ -157,12 +159,15 @@ def refine(
     diagnostics=False,
     capture=None,
     oracle_target=None,
+    oracle_positive_weight=None,
     update_stats=None,
     trace=None,
 ):
     """Oracle targets are allowed solely in the explicitly diagnostic path."""
     if oracle_target is not None and (training or spec.mode != "logit_gradient"):
         raise ValueError("The oracle is an evaluation-only logit CE control")
+    if oracle_positive_weight is not None and oracle_target is None:
+        raise ValueError("Balanced oracle requires diagnostic targets")
     x, context, nodes = inputs
     candidate = TypedCandidate(context, nodes)
     mask = candidate.mask[..., None]
@@ -215,7 +220,14 @@ def refine(
             if oracle_target is not None:
                 # CE over each molecule's valid unknown pairs, independently across the batch.
                 target = torch.nn.functional.one_hot(oracle_target, z.shape[-1]).to(z)
-                gradient = (p - target) * mask / mask.sum(1, keepdim=True).clamp_min(1)
+                if oracle_positive_weight is None:
+                    gradient = (p - target) * mask / mask.sum(1, keepdim=True).clamp_min(1)
+                else:
+                    positive = mask & (oracle_target[..., None] > 0)
+                    weights = group_weights(
+                        positive, mask & ~positive, p.new_tensor(oracle_positive_weight), dim=1
+                    )
+                    gradient = (p - target) * weights.to(p)
                 origin = z
             elif spec.mode == "logit_gradient":
                 origin, gradient = latent, gz
@@ -271,6 +283,7 @@ class Replay:
         self.clock = 0
         self.inserted = {}
         self.last_ages = []
+        self.last_positions = []
         self.attempts = 0
 
     def state_dict(self):
@@ -291,12 +304,14 @@ class Replay:
         hits = 0
         self.attempts = int(chosen.sum())
         self.last_ages = []
+        self.last_positions = []
         z = fresh.clone()
         for i, key in enumerate(keys):
             if chosen[i] and key in self.items:
                 z[i] = self.items[key].to(z)
                 hits += 1
                 self.last_ages.append(self.clock - self.inserted[key])
+                self.last_positions.append(i)
         return z, hits
 
     def add(self, keys, final):

@@ -203,3 +203,72 @@ salvata dal comando `train` è deterministica salvo `--stochastic`. I candidati
 iniziali delle traiettorie sono appaiati per seed e molecola. I checkpoint e
 il log della corruzione, delle probabilità e delle metriche rimangono
 separati dagli studi warm-start precedenti.
+
+## Diagnosi dei grafi sparsi
+
+Il [report](SPARSE_GRAPH_DIAGNOSTICS.md) descrive i checkpoint congelati, le
+loss, il protocollo di overfitting e le ablation. Il
+[notebook](notebooks/ebt_sparse_analysis.ipynb) legge gli artefatti salvati.
+
+```bash
+EBT=artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt
+DIRECT=artifacts/rwpe-warm-start-s42/checkpoints/epoch=47-step=12000.ckpt
+S2=artifacts/ebt-s2-alignment
+OUT=artifacts/ebt-sparse-alignment
+CUTOFF=-0.8816981315612793
+
+for profile in A0 A1 A5 A6; do
+  caffeinate -i uv run --locked python -m graph_ebt_aligned.sparse --accelerator mps \
+    --ebt "$EBT" --aligned "$S2/cpu-final-$profile/selected.ckpt" --oracles \
+    --output "$OUT/mac-diagnose-$profile" || break
+done
+caffeinate -i uv run --locked python -m graph_ebt_aligned.sparse --accelerator mps \
+  --ebt "$EBT" --direct "$DIRECT" --output "$OUT/mac-diagnose-controls"
+
+for flag in rmsnorm energy-scale; do
+  caffeinate -i uv run --locked python -m graph_ebt_aligned.sparse --accelerator mps \
+    --ebt "$EBT" --aligned "$S2/cpu-final-A6/selected.ckpt" \
+    "--disable-$flag" --output "$OUT/mac-A6-no-$flag" || break
+done
+
+caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 --sparse-arm B5 \
+  --accelerator mps --smoke --ebt "$EBT" --cutoff "$CUTOFF" --output "$OUT/mac-smoke"
+
+for profile in A0 A5 A6; do
+  for count in 1 32 64; do
+    caffeinate -i uv run --locked graph-ebt-aligned overfit --s2 --profile "$profile" \
+      --accelerator mps --overfit-graphs "$count" --iterations 100 --ebt "$EBT" \
+      --cutoff "$CUTOFF" --output "$OUT/mac-overfit-$profile-$count" || break
+  done
+done
+
+for arm in B0 B1 B2 B3 B4 B5; do
+  caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 --sparse-arm "$arm" \
+    --accelerator mps --epochs 2 --ebt "$EBT" --cutoff "$CUTOFF" \
+    --output "$OUT/mac-pilot-$arm" || break
+done
+for weight in 0.25 0.75; do
+  caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 --sparse-arm B3 \
+    --positive-weight "$weight" --accelerator mps --epochs 2 --ebt "$EBT" \
+    --cutoff "$CUTOFF" --output "$OUT/mac-B3-weight-$weight" || break
+done
+for arm in R0 R1 R2 R3; do
+  caffeinate -i uv run --locked graph-ebt-aligned train --s2 --profile A6 --replay-arm "$arm" \
+    --accelerator mps --epochs 2 --ebt "$EBT" --cutoff "$CUTOFF" \
+    --output "$OUT/mac-pilot-$arm" || break
+done
+
+# Esempio di self-verification con la soglia comune e il prior del checkpoint.
+caffeinate -i uv run --locked graph-ebt-aligned verify --s2 --accelerator mps \
+  --ebt "$EBT" --aligned "$OUT/mac-pilot-B3/checkpoints/last.ckpt" \
+  --cutoff "$CUTOFF" --output "$OUT/mac-B3-verify"
+```
+
+Per l'analisi dei piloti, passare ogni `checkpoints/last.ckpt` al comando
+`python -m graph_ebt_aligned.sparse` con un nuovo `--output`. L'ultimo
+checkpoint mantiene fisso il numero di aggiornamenti fra B0–B5 e R0–R3.
+Il checkpoint selezionato per CE di validation è salvato a parte. A5
+rimane disponibile passando `--profile A5`. Il peso positivo è 0,5 e il
+peso del tipo 1.0 salvo `--positive-weight` e `--type-weight`.
+La modalità `--oracles` salva due controlli con target in sottocartelle
+dedicate. Le soglie fit sulla validation restano esplorative.

@@ -39,6 +39,19 @@ from graph_ebt_aligned.training import AlignedModel, Indexed, load_aligned, over
 from graph_ebt_aligned.verification import gaussian_verification
 
 STEPS = (0, 1, 2, 3, 4, 8, 16, 32)
+SPARSE_ARMS = {
+    f"B{i}": value
+    for i, value in enumerate(
+        (
+            ("gaussian", "ce"),
+            ("marginal", "ce"),
+            ("gaussian", "balanced"),
+            ("marginal", "balanced"),
+            ("gaussian", "factorized"),
+            ("marginal", "factorized"),
+        )
+    )
+}
 ALPHAS = (0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10)
 MODES = ("logit_gradient", "official_ebt_gradient")
 
@@ -330,6 +343,12 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, default="A0")
     parser.add_argument("--s2", action="store_true", help="Use the cumulative S2 ablations")
     parser.add_argument("--fixed-corruption", action="store_true")
+    parser.add_argument("--sparse-arm", choices=SPARSE_ARMS)
+    parser.add_argument("--replay-arm", choices=("R0", "R1", "R2", "R3"))
+    parser.add_argument("--positive-weight", type=float, default=0.5)
+    parser.add_argument("--type-weight", type=float, default=1.0)
+    parser.add_argument("--last-evaluation", action="store_true")
+    parser.add_argument("--overfit-graphs", type=int, choices=(1, 32, 64))
     parser.add_argument("--fine-tune", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--warmup-steps", type=int)
@@ -374,6 +393,29 @@ def main():
     if args.profile not in profiles:
         parser.error("Unknown profile for the selected study")
     spec = replace(profiles[args.profile], **overrides)
+    objective = "ce"
+    if args.sparse_arm and args.replay_arm:
+        parser.error("Choose either a loss/initialization ablation or a replay ablation")
+    if args.sparse_arm or args.replay_arm:
+        if not args.s2 or args.command != "train" or args.profile not in {"A5", "A6"}:
+            parser.error("Sparse and replay ablations require S2 training with A5 or A6")
+        if (
+            not 0 <= args.positive_weight <= 1
+            or not np.isfinite(args.type_weight)
+            or args.type_weight < 0
+        ):
+            parser.error("Invalid loss weights")
+        args.last_evaluation = True
+    if args.sparse_arm:
+        initial, objective = SPARSE_ARMS[args.sparse_arm]
+        if "initial" in overrides:
+            parser.error("The sparse arm specifies the initialization")
+        spec = replace(spec, initial=initial)
+    if args.replay_arm:
+        if "replay_probability" in overrides or args.fixed_corruption:
+            parser.error("The replay arm specifies replay probability and corruption policy")
+        args.fixed_corruption = args.replay_arm in {"R0", "R1"}
+        spec = replace(spec, replay_probability=0.5 if args.replay_arm in {"R1", "R3"} else 0.0)
     if args.warmup_steps is not None and args.warmup_steps < 0:
         parser.error("Warmup must be nonnegative")
     if args.resume and (args.command != "train" or args.fine_tune):
@@ -399,7 +441,7 @@ def main():
     if args.smoke:
         data_cfg.update(max_samples=64, batch_size=8)
         args.epochs = 2 if args.s2 else 1
-        if args.s2:
+        if args.s2 and not args.replay_arm:
             args.fixed_corruption = True
         args.iterations = 3
     data = MolecularDataModule(data_cfg, args.seed)
@@ -425,6 +467,9 @@ def main():
             precision="32-true",
             model=dict(config["model"], rwpe=config["rwpe"]),
             optimizer=dict(config["training"], warmup_steps=args.warmup_steps),
+            objective=dict(
+                mode=objective, positive_weight=args.positive_weight, type_weight=args.type_weight
+            ),
         ),
     )
     if args.s2:
@@ -446,6 +491,12 @@ def main():
         training = dict(config["training"], init_std=config["refinement"]["init_std"])
         if args.warmup_steps is not None:
             training["warmup_steps"] = args.warmup_steps
+        if args.sparse_arm:
+            training.update(
+                loss=objective, positive_weight=args.positive_weight, type_weight=args.type_weight
+            )
+        if args.replay_arm:
+            training["separate_replay_rng"] = True
         if args.command == "overfit":
             training["learning_rate"] = 0.003
         marginal = None
@@ -464,7 +515,22 @@ def main():
             info,
         )
         if args.command == "overfit":
-            result = overfit(module, data.splits["train"], manager, args.output, args.iterations)
+            if args.overfit_graphs:
+                from graph_ebt_aligned.sparse_overfit import sparse_overfit
+
+                result = sparse_overfit(
+                    module,
+                    data.splits["train"],
+                    manager,
+                    args.output,
+                    args.iterations,
+                    args.overfit_graphs,
+                    cutoff,
+                )
+            else:
+                result = overfit(
+                    module, data.splits["train"], manager, args.output, args.iterations
+                )
             write_json(args.output / "run.json", info | {"final": result})
             return
         if args.fine_tune:
@@ -489,7 +555,9 @@ def main():
                 if saved_h[key] != module.hparams[key]:
                     parser.error(f"Resume requires the original {key} configuration")
         fit(args, module, data, manager)
-        checkpoint = args.output / "selected.ckpt"
+        checkpoint = args.output / (
+            "checkpoints/last.ckpt" if args.last_evaluation else "selected.ckpt"
+        )
     else:
         checkpoint = args.aligned
     module = manager.move(load_aligned(checkpoint, direct))

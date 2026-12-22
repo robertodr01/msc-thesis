@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm.auto import tqdm
 
 from graph_ebt_aligned.dynamics import Dynamics, Replay, TypedCandidate, initialize, refine
+from graph_ebt_aligned.objectives import typed_loss
 
 
 class Indexed(Dataset):
@@ -57,16 +58,25 @@ class AlignedModel(pl.LightningModule):
         self.replay = Replay(spec.replay_capacity)
         self.train_rng = torch.Generator().manual_seed(seed + 3)
         self.trace_path = None
+        self.replay_rng = (
+            torch.Generator().manual_seed(seed + 13)
+            if training.get("separate_replay_rng")
+            else None
+        )
         self.val_rng = torch.Generator().manual_seed(seed + 1)
 
     def on_save_checkpoint(self, checkpoint):
         checkpoint["aligned_train_rng"] = self.train_rng.get_state()
         checkpoint["aligned_replay"] = self.replay.state_dict()
+        if self.replay_rng is not None:
+            checkpoint["aligned_replay_rng"] = self.replay_rng.get_state()
 
     def on_load_checkpoint(self, checkpoint):
         if "aligned_train_rng" in checkpoint:
             self.train_rng.set_state(checkpoint["aligned_train_rng"].cpu())
             self.replay.load_state_dict(checkpoint["aligned_replay"])
+        if self.replay_rng is not None and "aligned_replay_rng" in checkpoint:
+            self.replay_rng.set_state(checkpoint["aligned_replay_rng"].cpu())
 
     def on_validation_epoch_start(self):
         self.val_rng.manual_seed(self.seed + 1)
@@ -92,7 +102,9 @@ class AlignedModel(pl.LightningModule):
         use_replay = training and self.spec.replay_probability > 0
         if use_replay:
             keys = self.replay.keys(batch["graph_id"], inputs, candidate.mask)
-            initial, hits = self.replay.mix(keys, initial, self.spec.replay_probability, rng)
+            initial, hits = self.replay.mix(
+                keys, initial, self.spec.replay_probability, self.replay_rng or rng
+            )
         updates = []
         trace = [] if training and self.trace_path else None
         post, _ = refine(
@@ -120,25 +132,51 @@ class AlignedModel(pl.LightningModule):
                 replay_ages=self.replay.last_ages,
                 refinement=trace,
             )
+            if self.replay_rng is not None:
+                p = initial.softmax(-1)
+                eligible = candidate.mask
+                denominator = eligible.sum(1).clamp_min(1)
+                positions = self.replay.last_positions
+                density = ((1 - p[..., 0]) * eligible).sum(1) / denominator
+                entropy = -(p * initial.log_softmax(-1)).sum(-1)
+                entropy = (entropy * eligible).sum(1) / denominator
+                row.update(
+                    replay_positions=positions,
+                    initial_density=density.cpu().tolist(),
+                    initial_entropy=entropy.cpu().tolist(),
+                )
             with self.trace_path.open("a") as out:
                 out.write(json.dumps(row) + "\n")
         target = batch["target"][:, candidate.i, candidate.j]
         mask = candidate.mask
 
-        def ce(logits):
-            per_pair = F.cross_entropy(logits.transpose(1, 2), target, reduction="none")
-            return (per_pair * mask).sum() / mask.sum().clamp_min(1)
-
-        final = ce(post[-1])
-        loss = (
-            torch.stack([ce(z) for z in post]).mean() if self.spec.supervision == "mean" else final
-        )
+        final = typed_loss(post[-1], target, mask)
+        mode = self.optimization.get("loss", "ce")
+        if mode == "ce" and self.spec.supervision == "final":
+            loss = final
+        else:
+            states = post if self.spec.supervision == "mean" else post[-1:]
+            loss = torch.stack(
+                [
+                    typed_loss(
+                        z,
+                        target,
+                        mask,
+                        mode=mode,
+                        weight=self.optimization.get("positive_weight", 0.5),
+                        beta=self.optimization.get("type_weight", 1.0),
+                    )
+                    for z in states
+                ]
+            ).mean()
         return loss, final, len(post), hits, updates
 
     def training_step(self, batch, batch_idx):
         loss, final, steps, hits, updates = self.objective(batch, True)
         size = len(batch["x"])
         self.log("train_ce", final, prog_bar=True, on_epoch=True, on_step=False, batch_size=size)
+        if self.optimization.get("loss", "ce") != "ce":
+            self.log("train_objective", loss, on_epoch=True, on_step=False, batch_size=size)
         self.log("train_steps", float(steps), on_epoch=True, on_step=True, batch_size=size)
         self.log("replay_hits", float(hits), on_epoch=True, on_step=True, batch_size=size)
         self.log("alpha", self.alpha.detach(), on_epoch=True, on_step=False, batch_size=size)

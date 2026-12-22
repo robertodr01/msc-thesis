@@ -23,7 +23,11 @@ def gaussian_verification(
         mask = candidate.mask
         for draw in range(max(budgets)):
             initial = initialize(
-                candidate, rng, method="gaussian", std=module.optimization["init_std"]
+                candidate,
+                rng,
+                method=spec.initial,
+                marginal=module.marginal,
+                std=module.optimization["init_std"],
             )
             noise = torch.Generator().manual_seed(seed + 50000 + batch * max(budgets) + draw)
             post, _ = refine(
