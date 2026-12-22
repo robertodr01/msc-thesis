@@ -126,3 +126,25 @@ class DirectGraphTransformer(nn.Module):
         h, _ = self.encoder(x, context, context, nodes)
         i, j = h[:, :, None], h[:, None, :]
         return self.head(torch.cat((i + j, i * j), -1)).squeeze(-1)
+
+
+class TypedDirectGraphTransformer(nn.Module):
+    """Predict five bond classes using typed observed edges and context RWPE."""
+
+    def __init__(self, hidden_dim=64, **kwargs):
+        super().__init__()
+        from graph_ebt_rwpe.data import BOND_CLASSES
+
+        edge_dim = 2 * BOND_CLASSES - 1
+        self.encoder = Encoder(hidden_dim, edge_dim=edge_dim, **kwargs)
+        self.head = nn.Sequential(
+            nn.Linear(2 * hidden_dim + edge_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, BOND_CLASSES),
+        )
+
+    def forward(self, x, context, nodes):
+        observed = torch.nn.functional.one_hot(context, self.head[-1].out_features).to(x.dtype)
+        h, edges = self.encoder(x, context, observed, nodes)
+        i, j = h[:, :, None], h[:, None, :]
+        return self.head(torch.cat((i + j, i * j, edges), dim=-1))

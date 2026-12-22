@@ -172,3 +172,47 @@ def completion_report(arrays, threshold, step_size, max_step=None):
         )
         previous = step, per_graph
     return rows, graph_rows
+
+
+def oracle_report(arrays, threshold, max_step=None):
+    """Compare the deployed threshold and oracle count by number of hidden bonds."""
+    rows = []
+    steps = sorted(int(key[7:]) for key in arrays if key.startswith("logits_"))
+    for step in steps:
+        if max_step is not None and step > max_step:
+            break
+        logits, target, mask = (arrays[f"{key}_{step}"] for key in ("logits", "target", "mask"))
+        scores = presence_logits(logits)
+        true_type = predicted_types(logits)
+        positive = mask & (target > 0)
+        count = positive.sum(1)
+        order = np.argsort(-np.where(mask, scores, -np.inf), axis=1, kind="stable")
+        ranks = np.argsort(order, axis=1)
+        for decoder, chosen in (
+            ("validation_threshold", mask & (scores >= threshold)),
+            ("oracle_count", mask & (ranks < count[:, None])),
+        ):
+            recalled = (chosen & positive).sum(1)
+            recall = np.divide(recalled, count, out=np.full(len(count), np.nan), where=count > 0)
+            missing = (positive & ~chosen).sum(1)
+            extra = (chosen & ~positive).sum(1)
+            wrong = (positive & chosen & (true_type != target)).sum(1)
+            connectivity = missing + extra == 0
+            exact = missing + extra + wrong == 0
+            for group in ("all", *np.unique(count).tolist()):
+                take = np.ones(len(count), dtype=bool) if group == "all" else count == group
+                rows.append(
+                    dict(
+                        step=step,
+                        decoder=decoder,
+                        missing_count=group,
+                        graph_count=int(take.sum()),
+                        bond_recall=finite_mean(recall[take]),
+                        missing_bonds=finite_mean(missing[take]),
+                        extra_bonds=finite_mean(extra[take]),
+                        wrong_bond_types=finite_mean(wrong[take]),
+                        connectivity_exact_match=finite_mean(connectivity[take]),
+                        exact_match=finite_mean(exact[take]),
+                    )
+                )
+    return rows

@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 from copy import deepcopy
 from pathlib import Path
 from shutil import copyfile
@@ -17,7 +18,12 @@ from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
 from sklearn.metrics import precision_recall_curve
 
-from graph_ebt_rwpe.completion import completion_report, exact_match_threshold, presence_logits
+from graph_ebt_rwpe.completion import (
+    completion_report,
+    exact_match_threshold,
+    oracle_report,
+    presence_logits,
+)
 from graph_ebt_rwpe.data import BOND_CLASSES, MolecularDataModule
 from graph_ebt_rwpe.diagnostics import (
     component_stats,
@@ -30,6 +36,7 @@ from graph_ebt_rwpe.diagnostics import (
 )
 from graph_ebt_rwpe.lightning_module import LinkPrediction
 from graph_ebt_rwpe.metrics import link_metrics
+from graph_ebt_rwpe.ranking import energy_gaps
 from graph_ebt_rwpe.refinement import Candidate, refine
 from graph_ebt_rwpe.utils.device import DeviceManager
 
@@ -134,11 +141,12 @@ def save_completion(output, arrays, threshold, step_size, max_step=None):
     rows, graphs = completion_report(arrays, threshold, step_size, max_step)
     write_csv(output / "completion.csv", rows)
     write_csv(output / "completion_graphs.csv", graphs)
+    write_csv(output / "oracle_diagnosis.csv", oracle_report(arrays, threshold, max_step))
     return rows
 
 
 @torch.no_grad()
-def evaluate_typed(module, data, manager, output):
+def evaluate_typed(module, data, manager, output, *, validation_only=False):
     module = manager.move(module).eval().requires_grad_(False)
     settings = module.config["refinement"]
     seed = module.config["seed"]
@@ -163,13 +171,13 @@ def evaluate_typed(module, data, manager, output):
             yield (x, context, nodes), candidate, target, history
 
     train_steps = settings["train_steps"]
-    val = list(batches(data.val_dataloader(), 1, train_steps))
+    maximum = max(train_steps, *settings["inference_steps"])
+    val = list(batches(data.val_dataloader(), 1, maximum if validation_only else train_steps))
     threshold = exact_match_threshold(
         np.concatenate([history[train_steps][0].cpu().numpy() for _, _, _, history in val]),
         np.concatenate([target.cpu().numpy() for _, _, target, _ in val]),
         np.concatenate([c.mask.cpu().numpy() for _, c, _, _ in val]),
     )
-    del val
     write_json(
         output / "threshold.json",
         dict(
@@ -181,8 +189,13 @@ def evaluate_typed(module, data, manager, output):
     arrays = {}
     anchors = []
     offset = 0
-    maximum = max(train_steps, *settings["inference_steps"])
-    for inputs, candidate, target, history in batches(data.test_dataloader(), 2, maximum):
+    if validation_only:
+        evaluation = iter(val)
+    else:
+        del val
+        evaluation = batches(data.test_dataloader(), 2, maximum)
+    probes = []
+    for inputs, candidate, target, history in evaluation:
         x, context, nodes = inputs
         target_logits = 8.0 * torch.nn.functional.one_hot(target, BOND_CLASSES) - 4.0
         context_logits = (
@@ -198,8 +211,21 @@ def evaluate_typed(module, data, manager, output):
                 zip(clean_energy, context_energy, strict=True)
             )
         )
-        offset += len(x)
         for step, (logits, energy, _, _, gradient) in history.items():
+            for kind, (gap, valid) in energy_gaps(
+                module.model, inputs, candidate, logits, target
+            ).items():
+                for index, value in enumerate(gap.masked_fill(~valid, torch.nan).cpu().tolist()):
+                    if np.isfinite(value):
+                        probes.append(
+                            dict(
+                                step=step,
+                                graph=offset + index,
+                                edit=kind,
+                                energy_gap=value,
+                                correct_order=value > 0,
+                            )
+                        )
             batch_arrays = dict(
                 logits=logits,
                 energy=energy,
@@ -212,6 +238,7 @@ def evaluate_typed(module, data, manager, output):
                 batch_arrays.update(zip(("total", "direct", "structural"), parts, strict=True))
             for key, tensor in batch_arrays.items():
                 arrays.setdefault(f"{key}_{step}", []).append(tensor.cpu().numpy())
+        offset += len(x)
     packed = {key: np.concatenate(parts) for key, parts in arrays.items()}
     rows = save_completion(output, packed, threshold, settings["step_size"])
     for row in rows:
@@ -221,6 +248,23 @@ def evaluate_typed(module, data, manager, output):
         row.update(average_precision=metrics["average_precision"], roc_auc=metrics["roc_auc"])
     write_csv(output / "trajectory.csv", rows)
     write_csv(output / "energy_anchors.csv", anchors)
+    write_csv(output / "energy_ranking_graphs.csv", probes)
+    probe_summary = []
+    for step in range(maximum + 1):
+        for kind in ("connectivity", "bond_type"):
+            gaps = np.array(
+                [r["energy_gap"] for r in probes if r["step"] == step and r["edit"] == kind]
+            )
+            probe_summary.append(
+                dict(
+                    step=step,
+                    edit=kind,
+                    pair_count=len(gaps),
+                    correct_order_fraction=float((gaps > 0).mean()) if len(gaps) else None,
+                    mean_energy_gap=float(gaps.mean()) if len(gaps) else None,
+                )
+            )
+    write_csv(output / "energy_ranking.csv", probe_summary)
     np.savez_compressed(output / "diagnostics.npz", **packed)
 
 
@@ -375,11 +419,22 @@ class TrainingEpoch(pl.Callback):
         trainer.datamodule.splits["train"].epoch = trainer.current_epoch + 1
 
 
-def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progress_bar=False):
+def run(
+    config,
+    output,
+    *,
+    accelerator=None,
+    checkpoint=None,
+    reuse=True,
+    progress_bar=False,
+    validation_only=False,
+):
     """Run a configuration, or evaluate a selected checkpoint in a separate directory."""
     if checkpoint is not None:
         module = LinkPrediction.load_from_checkpoint(checkpoint, map_location="cpu")
         config = module.config
+    if validation_only and not config["data"].get("typed"):
+        raise ValueError("Validation-only evaluation requires typed completion")
     settings = config["training"]
     if settings["devices"] != 1 or str(settings["precision"]) not in ("32", "32-true"):
         raise ValueError("This experiment uses one device in FP32")
@@ -392,7 +447,7 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progre
     ):
         raise ValueError("Invalid refinement settings")
     manager = DeviceManager({"accelerator": accelerator or settings["accelerator"]})
-    identity = dict(config=config, device=manager.metadata())
+    identity = dict(config=config, device=manager.metadata(), validation_only=validation_only)
     if checkpoint is not None:
         identity["checkpoint_sha256"] = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
     code = hashlib.sha256()
@@ -432,7 +487,10 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progre
     training_time = training_peak = None
     if checkpoint is None:
         if progress_bar:
-            print(f"Training {output.name} on {manager.accelerator}", flush=True)
+            weight = config.get("ranking", {}).get("weight", 0.0)
+            print(
+                f"Training {output.name} on {manager.accelerator} (ranking={weight:g})", flush=True
+            )
         kind = "baseline" if config["variant"] == "direct" else "ebt"
         module = LinkPrediction(config, kind)
         best = ModelCheckpoint(
@@ -464,8 +522,10 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progre
         module = LinkPrediction.load_from_checkpoint(selected, map_location="cpu")
     else:
         copyfile(checkpoint, selected)
-    evaluator = evaluate_typed if module.typed else evaluate
-    evaluator(module, data, manager, output)
+    if module.typed:
+        evaluate_typed(module, data, manager, output, validation_only=validation_only)
+    else:
+        evaluate(module, data, manager, output)
     write_json(
         complete,
         dict(
@@ -475,6 +535,8 @@ def run(config, output, *, accelerator=None, checkpoint=None, reuse=True, progre
             parameters=sum(p.numel() for p in module.parameters()),
             backend=manager.accelerator,
             typed=module.typed,
+            split="validation" if validation_only else "test",
+            ranking_weight=config.get("ranking", {}).get("weight", 0.0),
             variant=config["variant"],
             seed=config["seed"],
             walk_length=config["rwpe"]["walk_length"],
@@ -501,9 +563,31 @@ def main():
     )
     parser.add_argument("--max-step", type=int, help="Limit offline analysis to the given step")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--validation-only", action="store_true", help="Evaluate only validation")
+    parser.add_argument(
+        "--ranking-weights", type=float, nargs="+", help="Sweep typed ranking weights"
+    )
+    parser.add_argument("--ranking-margin", type=float, default=1.0, help="Energy gap margin")
+    parser.add_argument("--epochs", type=int, help="Override the training epoch budget")
     parser.add_argument("--progress-bar", action="store_true", help="Show training progress")
     args = parser.parse_args()
-    from graph_ebt_rwpe.plots import plot_cohort, plot_completion
+    from graph_ebt_rwpe.plots import plot_cohort, plot_completion, plot_ranking_sweep
+
+    if args.ranking_weights is not None:
+        if args.command != "train" or not args.typed:
+            parser.error("--ranking-weights applies to train --typed")
+        if any(not math.isfinite(w) or w < 0 for w in args.ranking_weights):
+            parser.error("Ranking weights must be finite and nonnegative")
+        if len(set(args.ranking_weights)) != len(args.ranking_weights):
+            parser.error("Ranking weights must be unique")
+        if len(args.ranking_weights) > 2 and not args.validation_only:
+            parser.error("Use --validation-only for a sweep with more than two weights")
+        if sum(w > 0 for w in args.ranking_weights) > 1 and not args.validation_only:
+            parser.error("Select one positive ranking weight on validation before testing")
+        if not math.isfinite(args.ranking_margin) or args.ranking_margin <= 0:
+            parser.error("Ranking margin must be finite and positive")
+    if args.epochs is not None and (args.epochs < 1 or args.command != "train"):
+        parser.error("--epochs requires train and a positive epoch count")
 
     if args.command == "analyze-completion":
         if not args.runs:
@@ -543,6 +627,7 @@ def main():
                 accelerator=args.accelerator,
                 checkpoint=args.checkpoint,
                 reuse=not args.force,
+                validation_only=args.validation_only,
             )
         ]
     else:
@@ -561,21 +646,37 @@ def main():
             if rwpe.get("mode") == "candidate" and rwpe.get("detach")
             else rwpe.get("mode", "none")
         )
-        paths = [
-            run(
-                variant_config(config, variant, seed, walk_length=k, smoke=args.smoke),
-                args.output,
-                accelerator=args.accelerator,
-                reuse=not args.force,
-                progress_bar=args.progress_bar,
-            )
-            for variant in (args.variants or [default_variant])
-            for seed in (args.seeds or [config["seed"]])
-            for k in (args.walk_lengths or [None])
-        ]
+        variants = args.variants or (["candidate"] if args.ranking_weights else [default_variant])
+        weights = args.ranking_weights if args.ranking_weights is not None else [None]
+        paths = []
+        for variant in variants:
+            for seed in args.seeds or [config["seed"]]:
+                for k in args.walk_lengths or [None]:
+                    for weight in weights:
+                        settings = variant_config(
+                            config, variant, seed, walk_length=k, smoke=args.smoke
+                        )
+                        if args.epochs is not None:
+                            settings["training"]["max_epochs"] = args.epochs
+                        output = args.output
+                        if weight is not None:
+                            settings["ranking"] = dict(weight=weight, margin=args.ranking_margin)
+                            output = output / f"ranking-{weight!r}"
+                        paths.append(
+                            run(
+                                settings,
+                                output,
+                                accelerator=args.accelerator,
+                                reuse=not args.force,
+                                progress_bar=args.progress_bar,
+                                validation_only=args.validation_only,
+                            )
+                        )
     for path in paths:
         print(path)
-    if any(json.loads((path / "run.json").read_text()).get("typed") for path in paths):
+    if args.ranking_weights is not None:
+        plot_ranking_sweep(paths, args.output)
+    elif any(json.loads((path / "run.json").read_text()).get("typed") for path in paths):
         plot_completion(paths, args.output)
     else:
         plot_cohort(paths, args.output / "figures")

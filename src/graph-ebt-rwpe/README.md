@@ -107,3 +107,79 @@ uv run --locked graph-ebt-rwpe analyze-completion \
 ```
 
 The offline command accepts completed run directories with `run.json` and `diagnostics.npz`. Omit `--max-step` to include the longer trajectories already recorded for the binary experiment.
+
+### Diagnose the decoder and train with an energy ranking loss
+
+The offline analysis adds `oracle_diagnosis.csv` to each run. It compares the
+frozen validation threshold with selecting the top *k* pairs by bond presence.
+In the oracle row, *k* is the true number of hidden bonds. Rows report bond recall,
+connectivity exact match, typed exact match and errors by number of hidden bonds.
+The oracle is a diagnostic that uses the labels. Deployment still uses the cutoff
+selected on validation.
+
+Typed evaluation also saves `energy_ranking.csv` and `energy_ranking_graphs.csv`.
+The connectivity probe exchanges the stronger and weaker candidate distributions
+between a missing true edge and a true non-edge. Both proposals have the same
+distribution of confidence and the same total bond probability. The type probe
+swaps the true class and its strongest competing bond type at one missing edge,
+keeping its probability of bond presence fixed. These edits preserve observed
+bonds. A positive energy gap means the more target-aligned proposal has lower
+energy. The reported accuracy counts strict orderings, with ties counted as
+failures. The type probe assesses class preferences given a missing-edge location.
+
+Ranking training adds `weight * relu(margin - (E(worse) - E(better)))`, averaged
+over valid probe pairs, to the step-3 cross-entropy. The probes come from detached
+final candidates. Their loss trains the energy network directly, while the
+cross-entropy still differentiates through all three updates. The checkpoint
+criterion is validation cross-entropy. Weight zero is the matched baseline.
+
+```bash
+# Validation pilot. Three runs on seed 42, each with the normal epoch budget.
+caffeinate -i uv run --locked graph-ebt-rwpe train --typed --accelerator mps \
+  --variants candidate --seeds 42 --ranking-weights 0 0.01 0.05 \
+  --ranking-margin 1 --validation-only --progress-bar \
+  --output artifacts/rwpe-ranking-pilot
+
+# Confirmation. Replace the example weight with the one chosen on validation.
+caffeinate -i uv run --locked graph-ebt-rwpe train --typed --accelerator mps \
+  --variants candidate --seeds 42 43 44 --ranking-weights 0 0.01 \
+  --ranking-margin 1 --progress-bar --output artifacts/rwpe-ranking-confirm
+
+# Oracle count diagnostics from archived test predictions
+uv run --locked graph-ebt-rwpe analyze-completion \
+  --runs artifacts/rwpe-typed-full/*-k8-s*/ --max-step 3 \
+  --output artifacts/rwpe-typed-diagnosis
+```
+
+Pilot evaluation reads validation predictions only. Compare `task_loss`,
+`connectivity_energy_order`, and `bond_type_energy_order` at step 3 in
+`ranking_runs.csv` before choosing a positive weight for confirmation.
+The run folder contains the full trajectories and ranking probes. The sweep
+folder contains `ranking_comparison.pdf` and the individual and aggregated CSVs.
+
+### Warm-start validation experiment
+
+Train a direct typed predictor with context RWPE and compare its output with
+three steps of a frozen typed EBT from either the direct logits or Gaussian
+initialization. All three are decoded with the presence cutoff chosen for the
+direct predictor on validation. The validation split is also used for checkpoint
+and cutoff selection, so this first comparison is exploratory.
+
+The direct predictor supplies eight proposals per molecule. The pool includes
+the threshold decode, the joint MAP decode and six independent categorical
+draws. Both selectors receive the same pool. The probability selector uses
+the sum of per-pair log-probabilities with the presence logit shifted by the
+validation cutoff. The energy selector uses logits of +4 for the chosen class
+and -4 for the others. The target is used to measure the oracle coverage and
+the excess errors of each selector.
+
+```bash
+caffeinate -i uv run --locked python -m graph_ebt_rwpe.warm_start \
+  --ebt artifacts/rwpe-typed-full/candidate-k8-s42-eb25bf4b1bd8e29d/selected.ckpt \
+  --accelerator mps --output artifacts/rwpe-warm-start-s42
+```
+
+The command saves the per-molecule comparison in `graphs.csv` and the aggregate
+counts in `summary.json`. To score test with the same proposer after model
+selection, add `--split test`, point `--direct` at the best checkpoint from
+the validation run, pass its cutoff to `--cutoff`, and choose a separate output directory.

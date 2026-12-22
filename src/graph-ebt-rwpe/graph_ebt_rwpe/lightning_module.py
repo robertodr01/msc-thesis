@@ -5,7 +5,12 @@ import torch
 from torch.nn import functional as F
 
 from graph_ebt_rwpe.data import BOND_CLASSES
-from graph_ebt_rwpe.models.transformer import DirectGraphTransformer, GraphEnergyTransformer
+from graph_ebt_rwpe.models.transformer import (
+    DirectGraphTransformer,
+    GraphEnergyTransformer,
+    TypedDirectGraphTransformer,
+)
+from graph_ebt_rwpe.ranking import energy_gaps, ranking_loss
 from graph_ebt_rwpe.refinement import Candidate, refine
 
 
@@ -16,12 +21,17 @@ class LinkPrediction(pl.LightningModule):
         self.config, self.kind = config, kind
         cls = GraphEnergyTransformer if kind == "ebt" else DirectGraphTransformer
         self.typed = config["data"].get("typed", False)
-        if self.typed and kind != "ebt":
-            raise ValueError("Typed completion requires an energy model")
+        if self.typed and kind == "baseline":
+            cls = TypedDirectGraphTransformer
         model_kwargs = dict(config["model"])
-        if self.typed:
+        if self.typed and kind == "ebt":
             model_kwargs["edge_dim"] = 2 * BOND_CLASSES - 1
-        self.model = cls(**model_kwargs, rwpe=config.get("rwpe") if kind == "ebt" else None)
+        self.model = cls(
+            **model_kwargs, rwpe=config.get("rwpe") if kind == "ebt" or self.typed else None
+        )
+        self.ranking = config.get("ranking", {})
+        if self.ranking.get("weight", 0) and not self.typed:
+            raise ValueError("Ranking supervision requires typed bond completion")
         self.loss_name = "ce" if self.typed else "bce"
         self.training_rng = torch.Generator().manual_seed(config["seed"] + 3)
         self.validation_rng = torch.Generator()
@@ -56,7 +66,7 @@ class LinkPrediction(pl.LightningModule):
             )
         return logits
 
-    def loss(self, batch, training):
+    def loss(self, batch, training, *, return_ranking=False):
         x, context, nodes = (batch[key] for key in ("x", "context", "nodes"))
         candidate = Candidate(context, nodes)
         initial = batch.get("initial_logits")
@@ -73,18 +83,37 @@ class LinkPrediction(pl.LightningModule):
         else:
             loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
         mask = candidate.mask
-        return (loss * mask).sum() / mask.sum().clamp_min(1)
+        task = (loss * mask).sum() / mask.sum().clamp_min(1)
+        if return_ranking:
+            gaps = energy_gaps(self.model, (x, context, nodes), candidate, logits, target)
+            return task, ranking_loss(gaps, self.ranking["margin"])
+        return task
 
     def _step(self, batch, stage):
-        loss = self.loss(batch, stage == "train")
+        training = stage == "train"
+        weight = self.ranking.get("weight", 0)
+        if training and weight:
+            loss, rank = self.loss(batch, training, return_ranking=True)
+            self.log(
+                "train_ranking",
+                rank,
+                on_epoch=True,
+                on_step=False,
+                prog_bar=True,
+                batch_size=len(batch["x"]),
+            )
+            objective = loss + weight * rank
+        else:
+            loss = objective = self.loss(batch, training)
         self.log(
             f"{stage}_{self.loss_name}",
             loss,
             on_step=False,
             on_epoch=True,
+            prog_bar=True,
             batch_size=len(batch["x"]),
         )
-        return loss
+        return objective
 
     def training_step(self, batch, batch_idx):
         return self._step(batch, "train")

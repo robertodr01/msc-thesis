@@ -543,3 +543,70 @@ def plot_completion(paths, output):
     summary = aggregate(rows, ("variant", "walk_length", "backend", "step"))
     write_csv(output / "completion_across_seeds.csv", summary)
     curve_grid(summary, metrics, output / "completion")
+
+
+def plot_ranking_sweep(paths, output):
+    """Report each loss weight independently and compare paired seeds."""
+    summaries = []
+    for path, meta in load_runs(paths):
+        rows = read_csv(path / "completion.csv")
+        probe_rows = read_csv(path / "energy_ranking.csv")
+        identity = {
+            key: meta[key]
+            for key in ("variant", "seed", "backend", "walk_length", "split", "ranking_weight")
+        }
+        for row in rows:
+            probes = {
+                f"{probe['edit']}_energy_order": probe["correct_order_fraction"]
+                for probe in probe_rows
+                if probe["step"] == row["step"]
+            }
+            summaries.append(identity | row | probes)
+    write_csv(output / "ranking_runs.csv", summaries)
+    keys = ("split", "backend", "variant", "walk_length", "ranking_weight", "step")
+    summary = aggregate(summaries, keys)
+    write_csv(output / "ranking_across_seeds.csv", summary)
+    for weight in sorted({row["ranking_weight"] for row in summaries}):
+        rows = [row for row in summary if row["ranking_weight"] == weight]
+        curve_grid(
+            rows,
+            {
+                "task_loss": "Cross-entropy",
+                "mrr": "MRR per molecule",
+                "exact_match": "Typed exact match",
+                "connectivity_energy_order": "Correct energy order, connectivity",
+                "bond_type_energy_order": "Correct energy order, type",
+                "fewer_errors_given_energy_decrease": "Fewer errors given lower energy",
+            },
+            output / f"ranking-{weight!r}" / "completion",
+        )
+
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.8), layout="constrained")
+    metrics = {
+        "task_loss": "Cross-entropy",
+        "connectivity_energy_order": "Correct energy order, connectivity",
+        "bond_type_energy_order": "Correct energy order, type",
+    }
+    for ax, (metric, label) in zip(axes, metrics.items(), strict=True):
+        for variant in LABELS:
+            rows = [
+                row
+                for row in summary
+                if row["metric"] == metric and row["variant"] == variant and row["step"] == "3"
+            ]
+            for k in sorted({row["walk_length"] for row in rows}):
+                points = [row for row in rows if row["walk_length"] == k]
+                ax.errorbar(
+                    [row["ranking_weight"] for row in points],
+                    [row["mean"] for row in points],
+                    yerr=[row["sd"] or 0 for row in points],
+                    color=COLORS[variant],
+                    label=f"{LABELS[variant]} K={k}",
+                    marker="o",
+                    capsize=3,
+                )
+        ax.set(xlabel="Ranking loss weight", ylabel=label)
+        ax.grid(alpha=0.2)
+        if ax.has_data():
+            ax.legend(frameon=False, fontsize=8)
+    save(fig, output / "ranking_comparison")
