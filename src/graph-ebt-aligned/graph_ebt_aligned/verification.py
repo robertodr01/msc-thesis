@@ -4,10 +4,39 @@ from dataclasses import replace
 
 import numpy as np
 import torch
-from graph_ebt_rwpe.completion import graph_metrics
+from graph_ebt_rwpe.completion import decode_bonds, graph_metrics
 from tqdm.auto import tqdm
 
 from graph_ebt_aligned.dynamics import initialize, refine
+
+
+def pool_diversity(raw, probs, classes, valid, left, right):
+    count = valid.sum(1).clip(min=1)
+    distinct = np.array([len(np.unique(graph, axis=0)) for graph in classes])
+    zeros = np.zeros(len(valid))
+    result = dict(
+        distinct=distinct,
+        duplicate_fraction=1 - distinct / classes.shape[1],
+        logit_rms=zeros,
+        js_divergence=zeros,
+        hamming=zeros,
+    )
+    if not len(left):
+        return result
+    delta = (raw[:, left] - raw[:, right]) ** 2
+    p, q = probs[:, left], probs[:, right]
+    midpoint = (p + q) / 2
+
+    def log(x):
+        return np.log(x.clip(min=1e-30))
+
+    js = (p * (log(p) - log(midpoint)) + q * (log(q) - log(midpoint))).sum(-1) / 2
+    result.update(
+        logit_rms=np.sqrt((delta.mean(-1) * valid[:, None]).sum(-1) / count[:, None]).mean(1),
+        js_divergence=((js * valid[:, None]).sum(-1) / count[:, None]).mean(1),
+        hamming=(((classes[:, left] != classes[:, right]) & valid[:, None]).sum(-1)).mean(1),
+    )
+    return result
 
 
 def gaussian_verification(
@@ -19,7 +48,7 @@ def gaussian_verification(
     rows = []
     offset = 0
     for batch, (inputs, candidate, _, target) in enumerate(tqdm(records, desc="Gaussian pools")):
-        scores, confidences, errors, ranks = [], [], [], []
+        scores, confidences, errors, ranks, states, distributions = [], [], [], [], [], []
         mask = candidate.mask
         for draw in range(max(budgets)):
             initial = initialize(
@@ -47,14 +76,21 @@ def gaussian_verification(
             values, _ = graph_metrics(
                 state.cpu().numpy(), target.cpu().numpy(), mask.cpu().numpy(), cutoff
             )
+            states.append(state.cpu().numpy())
+            distributions.append(p.cpu().numpy())
             errors.append(values["errors"])
             ranks.append(values["mrr"])
             scores.append(energy.cpu().numpy())
             confidences.append(confidence.cpu().numpy())
         e, q, d, mrr = (np.stack(series, axis=1) for series in (scores, confidences, errors, ranks))
+        raw = np.stack(states, axis=1)
+        prob = np.stack(distributions, axis=1)
+        valid = mask.cpu().numpy()
+        classes = np.stack([decode_bonds(z, cutoff, valid) for z in states], axis=1)
         random = np.random.default_rng(seed + batch)
         for k in budgets:
             a, b = np.triu_indices(k, 1)
+            diversity = pool_diversity(raw[:, :k], prob[:, :k], classes[:, :k], valid, a, b)
             energy_delta = e[:, a] - e[:, b]
             error_delta = d[:, a] - d[:, b]
             eligible = error_delta != 0
@@ -75,6 +111,7 @@ def gaussian_verification(
                     rows.append(
                         dict(
                             graph=offset + i,
+                            **{key: float(value[i]) for key, value in diversity.items()},
                             candidates=k,
                             method=method,
                             choice=int(index),
@@ -100,6 +137,11 @@ def gaussian_verification(
                 "errors",
                 "exact",
                 "mrr",
+                "logit_rms",
+                "js_divergence",
+                "hamming",
+                "distinct",
+                "duplicate_fraction",
                 "pool_mean_errors",
                 "pool_exact_rate",
                 "oracle_covered",

@@ -83,12 +83,16 @@ def provenance(args, manager, config):
         Path(__file__).parent,
         Path(__file__).resolve().parents[2] / "graph-ebt-rwpe" / "graph_ebt_rwpe",
     )
-    for base in package_paths:
+    edge_source = (
+        Path(__file__).resolve().parents[2] / "graph-ebt-edge-aware" / "graph_ebt_edge_aware"
+    )
+    for base in (*package_paths, edge_source):
         for path in sorted(base.rglob("*.py")):
             fingerprint.update(str(path.relative_to(base)).encode())
             fingerprint.update(path.read_bytes())
     return dict(
         official_commit=OFFICIAL_COMMIT,
+        digress_commit="bdfa10cdedc9e274c755ac17dc42d633ea8f5909",
         local_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         local_dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], text=True)),
         local_source_sha256=fingerprint.hexdigest(),
@@ -359,6 +363,10 @@ def main():
     parser.add_argument("--replay-arm", choices=("R0", "R1", "R2", "R3"))
     parser.add_argument("--positive-weight", type=float, default=0.5)
     parser.add_argument("--type-weight", type=float, default=1.0)
+    parser.add_argument("--edge-arm", choices=("E0", "E1", "E2", "E3", "E4", "E5"))
+    parser.add_argument("--edge-features", nargs="*", default=())
+    parser.add_argument("--edge-width", type=int)
+    parser.add_argument("--edge-rwpe", choices=("candidate", "context", "detached", "none"))
     parser.add_argument("--last-evaluation", action="store_true")
     parser.add_argument("--overfit-graphs", type=int, choices=(1, 32, 64))
     parser.add_argument("--fine-tune", action="store_true")
@@ -409,7 +417,11 @@ def main():
     if args.sparse_arm and args.replay_arm:
         parser.error("Choose either a loss/initialization ablation or a replay ablation")
     if args.sparse_arm or args.replay_arm:
-        if not args.s2 or args.command != "train" or args.profile not in {"A5", "A6"}:
+        if (
+            not args.s2
+            or (args.command != "train" and not (args.edge_arm and args.command == "overfit"))
+            or args.profile not in {"A5", "A6"}
+        ):
             parser.error("Sparse and replay ablations require S2 training with A5 or A6")
         if (
             not 0 <= args.positive_weight <= 1
@@ -428,6 +440,37 @@ def main():
             parser.error("The replay arm specifies replay probability and corruption policy")
         args.fixed_corruption = args.replay_arm in {"R0", "R1"}
         spec = replace(spec, replay_probability=0.5 if args.replay_arm in {"R1", "R3"} else 0.0)
+    edge_options = {}
+    if args.edge_arm:
+        if not (args.s2 and args.profile == "A6" and args.command in {"train", "overfit"}):
+            parser.error("Edge arms require S2 A6 training or overfitting")
+        if args.direct or args.fine_tune or spec.initial != "gaussian":
+            parser.error("Edge arms use autonomous Gaussian initialization and train from scratch")
+        args.last_evaluation = True
+        if args.edge_arm != "E0":
+            edge_options = dict(
+                backbone="edge",
+                aggregation="all" if args.edge_arm == "E1" else "unknown",
+                features=tuple(args.edge_features),
+            )
+            if args.edge_width is not None:
+                edge_options["hidden_dim"] = args.edge_width
+        if args.edge_arm in {"E3", "E4"}:
+            spec = replace(spec, alpha_scope="pair")
+        if args.edge_arm == "E4":
+            spec = replace(
+                spec,
+                norm_state=overrides.get("norm_state", False),
+                energy_temperature=overrides.get("energy_temperature", 0.0),
+            )
+        if args.edge_rwpe:
+            edge_options["rwpe"] = dict(
+                mode="candidate" if args.edge_rwpe == "detached" else args.edge_rwpe,
+                detach=args.edge_rwpe == "detached",
+                walk_length=8,
+            )
+        if args.edge_arm == "E5":
+            spec = replace(spec, mode="logit_gradient")
     if args.warmup_steps is not None and args.warmup_steps < 0:
         parser.error("Warmup must be nonnegative")
     if args.command in {"train", "overfit"} and spec.steps == 0:
@@ -479,7 +522,7 @@ def main():
             dynamics=asdict(spec),
             cutoff=cutoff,
             precision="32-true",
-            model=dict(config["model"], rwpe=config["rwpe"]),
+            model=dict(config["model"], rwpe=config["rwpe"]) | edge_options,
             optimizer=dict(config["training"], warmup_steps=args.warmup_steps),
             objective=dict(
                 mode=objective, positive_weight=args.positive_weight, type_weight=args.type_weight
@@ -497,7 +540,7 @@ def main():
         return
     if args.command in {"train", "overfit"}:
         pl.seed_everything(args.seed, workers=True)
-        model_cfg = dict(config["model"], rwpe=config["rwpe"])
+        model_cfg = dict(config["model"], rwpe=config["rwpe"]) | edge_options
         if args.command == "overfit" and args.overfit_width:
             model_cfg.update(hidden_dim=args.overfit_width)
         if args.smoke and args.command == "overfit":
@@ -564,6 +607,7 @@ def main():
                 parser.error("Resume requires the original training cohort and corruption policy")
             if args.warmup_steps is not None and previous["arguments"]["epochs"] != args.epochs:
                 parser.error("Resume with a scheduler requires the original planned epoch budget")
+            saved_h["spec"].setdefault("alpha_scope", "graph")
             for key in ("model", "spec", "seed", "training"):
                 if saved_h[key] != module.hparams[key]:
                     parser.error(f"Resume requires the original {key} configuration")

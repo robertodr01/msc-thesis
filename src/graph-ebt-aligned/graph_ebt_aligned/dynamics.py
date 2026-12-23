@@ -31,8 +31,11 @@ class Dynamics:
     replay_probability: float = 0.0
     replay_capacity: int = 192
     initial: str = "gaussian"
+    alpha_scope: str = "graph"
 
     def __post_init__(self):
+        if self.alpha_scope not in {"graph", "pair"}:
+            raise ValueError("Invalid energy modulation scope")
         if self.mode not in {"logit_gradient", "official_ebt_gradient"}:
             raise ValueError(f"Unknown gradient coordinate {self.mode}")
         if self.initial not in {"gaussian", "official", "warm", "marginal"}:
@@ -198,7 +201,11 @@ def refine(
             noise = std * draw(z.shape, rng, z) * mask
         latent = z + noise if step < steps and std else z
         p = latent.softmax(-1)
-        energy = model(x, context, candidate.from_probabilities(p), nodes)
+        dense = candidate.from_probabilities(p)
+        if spec.alpha_scope == "pair" and spec.energy_temperature:
+            energy, pair_energy = model.energy_terms(x, context, dense, nodes)
+        else:
+            energy = model(x, context, dense, nodes)
         higher = training and (not spec.truncate or step == steps - 1)
         if record:
             gp, gz = torch.autograd.grad(energy.sum(), (p, latent), create_graph=higher)
@@ -210,13 +217,20 @@ def refine(
         if step < steps:
             scaled = alpha
             if spec.energy_temperature:
-                # The graph readout sums pair energies. Work with a per-valid-pair scale.
-                per_pair = energy / (nodes.sum(-1) * (nodes.sum(-1) - 1) / 2).clamp_min(1)
-                if not higher:
-                    per_pair = per_pair.detach()
-                scaled = (
-                    alpha * (per_pair / spec.energy_temperature).clamp(-10, 10).exp()[:, None, None]
-                )
+                if spec.alpha_scope == "pair":
+                    local = pair_energy[:, candidate.i, candidate.j, None]
+                    scaled = (
+                        alpha
+                        * ((local if higher else local.detach()) / spec.energy_temperature).exp()
+                    )
+                else:
+                    per_pair = energy / (nodes.sum(-1) * (nodes.sum(-1) - 1) / 2).clamp_min(1)
+                    if not higher:
+                        per_pair = per_pair.detach()
+                    scaled = (
+                        alpha
+                        * (per_pair / spec.energy_temperature).clamp(-10, 10).exp()[:, None, None]
+                    )
             if oracle_target is not None:
                 # CE over each molecule's valid unknown pairs, independently across the batch.
                 target = torch.nn.functional.one_hot(oracle_target, z.shape[-1]).to(z)

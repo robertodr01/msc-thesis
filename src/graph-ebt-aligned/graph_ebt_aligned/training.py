@@ -45,7 +45,13 @@ class AlignedModel(pl.LightningModule):
                 "provenance": provenance,
             }
         )
-        self.network = GraphEnergyTransformer(**model, edge_dim=2 * BOND_CLASSES - 1)
+        model_options = dict(model)
+        if model_options.pop("backbone", "legacy") == "edge":
+            from graph_ebt_edge_aware.model import EdgeEnergy
+
+            self.network = EdgeEnergy(**model_options)
+        else:
+            self.network = GraphEnergyTransformer(**model_options, edge_dim=2 * BOND_CLASSES - 1)
         self.spec = spec
         self.seed = seed
         self.optimization = training

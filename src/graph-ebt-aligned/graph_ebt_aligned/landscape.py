@@ -59,7 +59,10 @@ def landscape_rows(
             )
         row["score_gap"] = row["positive_score_mean"] - row["negative_score_mean"]
         if scales is not None and following is not None:
-            descent = scales[step][:, None, None] * energy_gradient
+            scale = scales[step].reshape(len(z), -1, 1)
+            descent = scale * energy_gradient
+            valid_scale = np.broadcast_to(scale[..., 0], mask.shape)[indices][mask[indices]]
+            row["effective_alpha_mean"] = float(valid_scale.mean())
             raw_next = origin - descent
             rebase = (origin - z) * mask[..., None]
             normalized = raw_next

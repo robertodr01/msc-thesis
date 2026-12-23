@@ -130,9 +130,15 @@ def inspect_records(records):
 def ranking(logits, target, mask):
     values, _ = graph_metrics(logits, target, mask, 0.0)
     scores = presence_logits(logits)
-    probability = np.exp(logits - np.logaddexp.reduce(logits, axis=-1, keepdims=True))
+    centered = logits.astype(np.float64)
+    centered -= centered.max(axis=-1, keepdims=True)
+    probability = np.exp(centered)
+    probability /= probability.sum(axis=-1, keepdims=True)
+    diagnostic_scores = presence_logits(centered)
     np.testing.assert_allclose(
-        1 / (1 + np.exp(-scores[mask])), probability[..., 1:].sum(-1)[mask], atol=2e-6
+        np.exp(-np.logaddexp(0.0, -diagnostic_scores[mask])),
+        probability[..., 1:].sum(-1)[mask],
+        atol=2e-6,
     )
     oracle = oracle_topk(logits, target, mask)
     oracle_macro = float(np.mean([r["recall_at_k"] for r in oracle]))

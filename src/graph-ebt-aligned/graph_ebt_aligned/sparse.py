@@ -168,7 +168,9 @@ def class_statistics(current, following, target, mask, cutoff, mode):
     return rows
 
 
-def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None, landscape=None):
+def diagnose(
+    records, module, seed, cutoff, *, oracle=None, overrides=None, landscape=None, raw=None
+):
     snapshots = {i: [] for i in range(max(STEPS) + 1)}
     target_rows, mask_rows, modulation = [], [], []
     effective_alpha = {i: [] for i in snapshots} if landscape is not None else None
@@ -221,7 +223,18 @@ def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None, land
                 else torch.ones_like(state.energy)
             )
             if effective_alpha is not None:
-                effective_alpha[step].append((ratio * alpha).detach().cpu().numpy())
+                scale = ratio * alpha
+                if spec.alpha_scope == "pair" and spec.energy_temperature:
+                    with torch.no_grad():
+                        _, pair = module.network.energy_terms(
+                            *inputs[:2],
+                            candidate.from_probabilities(state.logits.softmax(-1)),
+                            inputs[-1],
+                        )
+                    scale = (
+                        alpha * (pair[:, candidate.i, candidate.j] / spec.energy_temperature).exp()
+                    )
+                effective_alpha[step].append(scale.detach().cpu().numpy())
             if step not in STEPS:
                 continue
             values = (
@@ -272,6 +285,19 @@ def diagnose(records, module, seed, cutoff, *, oracle=None, overrides=None, land
         indices, weight, destination = landscape
         scales = {step: np.concatenate(parts) for step, parts in effective_alpha.items()}
         gain = norm.weight.detach().cpu().numpy() if norm is not None else None
+        if raw is not None:
+            raw["mask"] = mask[indices]
+            raw["alpha_nominal"] = np.asarray(float(alpha.detach().cpu()))
+            for step in STEPS:
+                for key, tensor in zip(
+                    ("logits", "grad_logit", "grad_probability", "update"),
+                    snapshots[step],
+                    strict=True,
+                ):
+                    raw[f"{step}_{key}"] = tensor[indices]
+                raw[f"{step}_effective_alpha"] = scales[step][indices]
+            if gain is not None:
+                raw["rmsnorm_gain"] = gain
         destination.extend(
             landscape_rows(
                 snapshots, target, mask, spec.mode, indices, weight, scales=scales, gain=gain
