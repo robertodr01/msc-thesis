@@ -17,6 +17,13 @@ def predicted_types(logits):
     return np.ones(logits.shape, dtype=np.int64)
 
 
+def decode_bonds(logits, threshold, mask):
+    """Decode valid unknown pairs; None suppresses all predictions."""
+    if threshold is None:
+        return np.zeros(mask.shape, dtype=np.int64)
+    return np.where(mask & (presence_logits(logits) >= threshold), predicted_types(logits), 0)
+
+
 def exact_match_threshold(logits, target, mask):
     """Maximize typed exact match on validation, breaking ties toward the highest cutoff."""
     scores = presence_logits(logits)
@@ -38,13 +45,14 @@ def graph_metrics(logits, target, mask, threshold):
     """Return one value per graph, counting every valid unknown pair once."""
     scores = presence_logits(logits)
     positive = (target > 0) & mask
-    predicted = (scores >= threshold) & mask
+    classes = decode_bonds(logits, threshold, mask)
+    predicted = classes > 0
     order = np.argsort(-np.where(mask, scores, -np.inf), axis=1, kind="stable")
     ranked = np.take_along_axis(positive, order, axis=1)
     reciprocal = (ranked / np.arange(1, scores.shape[1] + 1)).max(axis=1)
     missing = (positive & ~predicted).sum(axis=1)
     extra = (predicted & ~positive).sum(axis=1)
-    wrong = (positive & predicted & (predicted_types(logits) != target)).sum(axis=1)
+    wrong = (positive & predicted & (classes != target)).sum(axis=1)
     loss, task_gradient = task_loss_gradient(logits, target, mask)
     return {
         "mrr": np.where(positive.any(axis=1), reciprocal, np.nan),

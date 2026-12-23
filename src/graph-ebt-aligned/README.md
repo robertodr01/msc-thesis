@@ -1,5 +1,17 @@
 # Graph-EBT alignment audit and experimental pipeline
 
+## Percorso per la tesi
+
+- [Review della codebase](CODEBASE_REVIEW.md) e
+  [audit di allineamento S2](EBT_S2_ALIGNMENT_AUDIT.md).
+- [Calibrazione separata](HELDOUT_CALIBRATION.md) e
+  [continuazione B0/B2 fino a 50 epoche](BALANCED_EXTENSION.md).
+- [Notebook di analisi](notebooks/ebt_sparse_analysis.ipynb).
+- [Pilota di allineamento storico](RESULTS.md). In quel pilota A1 indica
+  la coordinata post-softmax. Con --s2, A1 indica la randomizzazione
+  dello step size e A6 usa la coordinata post-softmax con il profilo completo.
+
+
 Read [EBT_ALIGNMENT_AUDIT.md](EBT_ALIGNMENT_AUDIT.md) before interpreting the profiles. The module uses the existing typed Graph Transformer, packed unknown pairs, corruption and splits. It writes only to the specified output folder. The original CLI and checkpoints are independent.
 
 ## Coordinates and profiles

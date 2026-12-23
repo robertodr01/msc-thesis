@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from graph_ebt_rwpe.completion import graph_metrics, predicted_types, presence_logits
+from graph_ebt_rwpe.completion import decode_bonds, graph_metrics, presence_logits
 from graph_ebt_rwpe.data import MolecularDataModule
 from graph_ebt_rwpe.experiment import write_csv, write_json
 from graph_ebt_rwpe.utils.device import DeviceManager
@@ -41,9 +41,7 @@ def stratified_halves(nodes, missing, seed):
 def evaluate_pairs(logits, target, mask, cutoff):
     """One row per graph; None encodes indefinitely suppressing all proposals."""
     positive = (target > 0) & mask
-    scores = presence_logits(logits)
-    threshold = np.inf if cutoff is None else cutoff
-    decoded = np.where(mask & (scores >= threshold), predicted_types(logits), 0)
+    decoded = decode_bonds(logits, cutoff, mask)
     recovered = positive & (decoded > 0)
     correct = recovered & (decoded == target)
     false = (~positive & (decoded > 0)).sum(1)
@@ -137,11 +135,13 @@ def ranking(logits, target, mask):
         1 / (1 + np.exp(-scores[mask])), probability[..., 1:].sum(-1)[mask], atol=2e-6
     )
     oracle = oracle_topk(logits, target, mask)
+    oracle_macro = float(np.mean([r["recall_at_k"] for r in oracle]))
     return dict(
         ap=float(average_precision_score((target > 0)[mask], scores[mask])),
         mrr=float(np.nanmean(values["mrr"])),
         hits_at_1=float(np.nanmean(values["hits_at_1"])),
-        oracle_recall_at_k=float(np.mean([r["recall_at_k"] for r in oracle])),
+        oracle_recall_at_k=oracle_macro,
+        oracle_recall_at_k_macro=oracle_macro,
         ce=float(np.average(values["task_loss"], weights=mask.sum(1))),
     )
 

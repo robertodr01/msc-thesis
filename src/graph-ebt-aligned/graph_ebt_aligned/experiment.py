@@ -35,7 +35,13 @@ from graph_ebt_aligned.dynamics import (
     train_marginal,
 )
 from graph_ebt_aligned.metrics import analyze
-from graph_ebt_aligned.training import AlignedModel, Indexed, load_aligned, overfit
+from graph_ebt_aligned.training import (
+    AlignedModel,
+    Indexed,
+    load_aligned,
+    overfit,
+    read_aligned_checkpoint,
+)
 from graph_ebt_aligned.verification import gaussian_verification
 
 STEPS = (0, 1, 2, 3, 4, 8, 16, 32)
@@ -65,7 +71,13 @@ def load_reference(path, manager):
 
 
 def provenance(args, manager, config):
-    paths = [args.ebt, args.direct, args.aligned, args.control_aligned]
+    paths = [
+        args.ebt,
+        args.direct,
+        args.aligned,
+        args.control_aligned,
+        getattr(args, "resume", None),
+    ]
     fingerprint = hashlib.sha256()
     package_paths = (
         Path(__file__).parent,
@@ -418,6 +430,8 @@ def main():
         spec = replace(spec, replay_probability=0.5 if args.replay_arm in {"R1", "R3"} else 0.0)
     if args.warmup_steps is not None and args.warmup_steps < 0:
         parser.error("Warmup must be nonnegative")
+    if args.command in {"train", "overfit"} and spec.steps == 0:
+        parser.error("Training and validation require at least one refinement step")
     if args.resume and (args.command != "train" or args.fine_tune):
         parser.error("Resume applies to training and is distinct from fine-tuning")
     if args.s2 and args.output.exists() and not args.resume:
@@ -540,8 +554,7 @@ def main():
                 "resume_trace.jsonl" if args.resume else "trace.jsonl"
             )
         if args.resume:
-            with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
-                saved = torch.load(args.resume, map_location="cpu", weights_only=True)
+            saved = read_aligned_checkpoint(args.resume)
             saved_h = saved["hyper_parameters"]
             previous = saved_h["provenance"]
             if (

@@ -233,8 +233,14 @@ class AlignedModel(pl.LightningModule):
         }
 
 
+def read_aligned_checkpoint(path):
+    """Load tensor checkpoints, including older manifests containing TorchVersion."""
+    with torch.serialization.safe_globals([torch.torch_version.TorchVersion]):
+        return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def load_aligned(path, proposer=None):
-    state = torch.load(path, map_location="cpu", weights_only=False)
+    state = read_aligned_checkpoint(path)
     h = state["hyper_parameters"]
     parameters = state["state_dict"]
     if h["spec"]["initial"] != "warm":

@@ -2,7 +2,13 @@
 
 import numpy as np
 import torch
-from graph_ebt_rwpe.completion import alignment, graph_metrics, presence_logits
+from graph_ebt_rwpe.completion import (
+    alignment,
+    decode_bonds,
+    graph_metrics,
+    presence_logits,
+    task_loss_gradient,
+)
 from graph_ebt_rwpe.metrics import link_metrics
 from graph_ebt_rwpe.models.rwpe import random_walk_pe
 
@@ -13,7 +19,8 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
     target = target.cpu().numpy()
     rows, graphs = [], []
     previous = None
-    for step, batches in states.items():
+    previous_step = None
+    for step, batches in sorted(states.items()):
         state = {key: torch.cat(parts) for key, parts in batches.items()}
         z, e, gz, gp, update, noise = (
             state[k]
@@ -37,12 +44,12 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
         gp_norm = gp.flatten(1).norm(dim=1).numpy()
         update_dot, update_cosine = alignment(-update.numpy(), task_gradient)
         gradient_point = z + noise
-        _, local_task_gradient = graph_metrics(gradient_point.numpy(), target, mask, cutoff)
+        _, local_task_gradient = task_loss_gradient(gradient_point.numpy(), target, mask)
         _, logit_cosine = alignment(gz.numpy(), local_task_gradient)
         # Ambient probability derivative aligned with CE evaluated at the same
         # normalized state treated as post-update logits, as in the official recurrence.
-        _, ambient_task_gradient = graph_metrics(
-            gradient_point.softmax(-1).numpy(), target, mask, cutoff
+        _, ambient_task_gradient = task_loss_gradient(
+            gradient_point.softmax(-1).numpy(), target, mask
         )
         _, probability_cosine = alignment(gp.numpy(), ambient_task_gradient)
         edge_ratio = (gz.norm(dim=-1) / gp.norm(dim=-1).clamp_min(1e-12)).numpy()
@@ -73,7 +80,7 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
         )
         for cls in range(p.shape[-1]):
             values[f"prob_class_{cls}"] = (p[..., cls] * active).sum(1).numpy() / n
-        predictions = np.where(presence_logits(z_np) >= cutoff, z_np[..., 1:].argmax(-1) + 1, 0)
+        predictions = decode_bonds(z_np, cutoff, mask)
         missing_target = (target > 0) & mask
         values["no_bond_baseline_errors"] = missing_target.sum(-1)
         values["predicted_unknown_bonds"] = ((predictions > 0) & mask).sum(-1)
@@ -120,13 +127,16 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
                 - previous["target_probability"],
                 initial_error_correction=_masked_ratio(predictions == target, initially_wrong),
             )
-        row = dict(step=step)
+        row = dict(step=step, previous_captured_step=previous_step)
         for key, v in values.items():
             valid = np.isfinite(v)
             row[key] = float(v[valid].mean()) if valid.any() else None
         stats = link_metrics(presence_logits(z_np), target > 0, mask, threshold=cutoff)
         row.update(average_precision=stats["average_precision"], roc_auc=stats["roc_auc"])
-        row["masked_cross_entropy"] = float(np.average(values["task_loss"], weights=n))
+        pair_count = mask.sum(1)
+        row["masked_cross_entropy"] = (
+            float(np.average(values["task_loss"], weights=pair_count)) if pair_count.any() else None
+        )
         if previous is not None:
             down = values["delta_energy"] < 0
             error_change = values["delta_errors"]
@@ -144,12 +154,14 @@ def analyze(states, candidate, inputs, target, cutoff, walk_length):
         graphs.extend(
             dict(
                 step=step,
+                previous_captured_step=previous_step,
                 graph=i,
                 **{k: v[i].item() if np.isfinite(v[i]) else None for k, v in values.items()},
             )
             for i in range(len(target))
         )
         previous = values
+        previous_step = step
     return rows, graphs
 
 

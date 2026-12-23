@@ -22,6 +22,7 @@ def link_metrics(logits, targets, masks, k=5, *, threshold=0.0):
     calibrated = precision_recall_fscore_support(
         y, s >= threshold, average="binary", zero_division=0
     )
+    oracle_recall = oracle_recovered / int(y.sum()) if y.any() else None
     result = {
         "bce": float(np.mean(np.logaddexp(0, s) - y * s)),
         "validation_logit_threshold": threshold,
@@ -30,7 +31,8 @@ def link_metrics(logits, targets, masks, k=5, *, threshold=0.0):
         "validation_threshold_f1": float(calibrated[2]),
         "context_identical_percent": 100 * identical / len(logits),
         "oracle_topk_recovered": oracle_recovered,
-        "oracle_topk_recall": oracle_recovered / int(y.sum()) if y.any() else None,
+        "oracle_topk_recall": oracle_recall,
+        "oracle_topk_recall_micro": oracle_recall,
         "roc_auc": float(roc_auc_score(y, s)) if np.unique(y).size == 2 else None,
         "average_precision": float(average_precision_score(y, s)) if y.any() else None,
         "precision": float(precision),
