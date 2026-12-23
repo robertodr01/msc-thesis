@@ -94,3 +94,21 @@ The pilot does not establish an advantage for local over global alpha.
 A next comparison should hold the edge backbone fixed and investigate
 energy selection and type discrimination with prespecified low-FP
 operating points before committing to a 50-epoch budget.
+
+## Seed 42 extension
+
+E2 continued from its epoch-10 checkpoint to 12,500 AdamW updates.
+E0 reuses the matched B2 checkpoint at 50 epochs. On the fixed 500
+evaluation molecules, step-3 AP is .3044 for E2 and .2133 for E0.
+At the nominal .05 FP operating point both incur .068 realized false
+bonds per graph. E2 recalls 5.01% versus 1.63% for E0 (1.936 vs 2.006
+typed errors). The E2 min-errors policy has 1.934 typed errors versus
+1.958 for no bond, recovering 55 correctly typed bonds and adding 43
+false bonds across 500 graphs. The original seed-42 results are
+exploratory. Source: artifacts/ebt-edge-aware/mac-extension-2.
+
+E3 is a separate ten-epoch ablation. Its step-3 AP is .2407 compared to
+.2424 for E2. At nominal .05 FP both recall 2.76%, with .062 and .054
+realized FP per graph respectively. E2 at 50 epochs reaches AP .3021
+by step 2 and .3039 at step 32. At low FP, its 16-proposal energy
+selector scores 1.932 errors, versus 1.920 for the oracle.
