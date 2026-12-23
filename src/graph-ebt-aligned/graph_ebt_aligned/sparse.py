@@ -169,15 +169,31 @@ def class_statistics(current, following, target, mask, cutoff, mode):
 
 
 def diagnose(
-    records, module, seed, cutoff, *, oracle=None, overrides=None, landscape=None, raw=None
+    records,
+    module,
+    seed,
+    cutoff,
+    *,
+    oracle=None,
+    overrides=None,
+    landscape=None,
+    raw=None,
+    budgets=STEPS,
 ):
-    snapshots = {i: [] for i in range(max(STEPS) + 1)}
+    snapshots = {i: [] for i in range(max(budgets) + 1)}
     target_rows, mask_rows, modulation = [], [], []
     effective_alpha = {i: [] for i in snapshots} if landscape is not None else None
+    noise_rows = {i: [] for i in snapshots} if landscape is not None else None
     rng = torch.Generator().manual_seed(seed + 1)
     for batch, (inputs, candidate, _, target) in enumerate(tqdm(records, desc="Frozen refinement")):
-        spec = replace(module.spec, steps=max(STEPS), noise_eval=0, **(overrides or {}))
-        alpha = module.alpha
+        spec = replace(
+            module.spec, **({"steps": max(budgets), "noise_eval": 0} | (overrides or {}))
+        )
+        alpha = (
+            module.alpha
+            if "alpha" not in (overrides or {})
+            else module.alpha.new_tensor(spec.alpha)
+        )
         norm = module.norm if spec.norm_state else None
         initial = initialize(
             candidate,
@@ -188,7 +204,7 @@ def diagnose(
         )
         options = {}
         if oracle:
-            spec, norm = Dynamics(steps=max(STEPS)), None
+            spec, norm = Dynamics(steps=max(budgets)), None
             options = {"oracle_target": target}
             if oracle == "balanced":
                 options["oracle_positive_weight"] = 0.5
@@ -197,7 +213,7 @@ def diagnose(
             inputs,
             initial,
             spec,
-            rng=rng,
+            rng=torch.Generator().manual_seed(seed + 50000 + batch),
             diagnostics=True,
             alpha=alpha,
             norm=norm,
@@ -213,7 +229,7 @@ def diagnose(
                     for t in (state.logits, state.grad_logit, state.grad_probability, state.update)
                 )
             )
-            if step not in STEPS and effective_alpha is None:
+            if step not in budgets and effective_alpha is None:
                 continue
             nodes = inputs[-1].sum(-1)
             valid = (nodes * (nodes - 1) / 2).clamp_min(1)
@@ -235,8 +251,8 @@ def diagnose(
                         alpha * (pair[:, candidate.i, candidate.j] / spec.energy_temperature).exp()
                     )
                 effective_alpha[step].append(scale.detach().cpu().numpy())
-            if step not in STEPS:
-                continue
+            if noise_rows is not None:
+                noise_rows[step].append(state.noise.cpu().numpy())
             values = (
                 nodes,
                 valid,
@@ -284,11 +300,12 @@ def diagnose(
 
         indices, weight, destination = landscape
         scales = {step: np.concatenate(parts) for step, parts in effective_alpha.items()}
+        decomposition = scales if not spec.noise_eval else None
         gain = norm.weight.detach().cpu().numpy() if norm is not None else None
         if raw is not None:
             raw["mask"] = mask[indices]
             raw["alpha_nominal"] = np.asarray(float(alpha.detach().cpu()))
-            for step in STEPS:
+            for step in budgets:
                 for key, tensor in zip(
                     ("logits", "grad_logit", "grad_probability", "update"),
                     snapshots[step],
@@ -298,17 +315,43 @@ def diagnose(
                 raw[f"{step}_effective_alpha"] = scales[step][indices]
             if gain is not None:
                 raw["rmsnorm_gain"] = gain
-        destination.extend(
-            landscape_rows(
-                snapshots, target, mask, spec.mode, indices, weight, scales=scales, gain=gain
-            )
+        details = landscape_rows(
+            snapshots,
+            target,
+            mask,
+            spec.mode,
+            indices,
+            weight,
+            scales=decomposition,
+            gain=gain,
+            noise={i: np.concatenate(v) for i, v in noise_rows.items()},
+            cutoff=cutoff,
         )
-    active = {step: snapshots[step][0] for step in STEPS}
+        from graph_ebt_rwpe.completion import decode_bonds
+
+        energies = {step: [] for step in snapshots}
+        for row in modulation:
+            energies[row["step"]].append(row["energy"])
+        for row in details[:-1]:
+            step = row["step"]
+            old = decode_bonds(snapshots[step][0], cutoff, mask)
+            new = decode_bonds(snapshots[step + 1][0], cutoff, mask)
+            change = (((new != target) & mask).sum(1) - ((old != target) & mask).sum(1))[indices]
+            decrease = (np.array(energies[step + 1]) < np.array(energies[step]))[indices]
+            row["energy_decrease_fraction"] = float(decrease.mean())
+            row["improved_given_energy_decrease"] = (
+                float((change[decrease] < 0).mean()) if decrease.any() else None
+            )
+            row["worsened_given_energy_decrease"] = (
+                float((change[decrease] > 0).mean()) if decrease.any() else None
+            )
+        destination.extend(details)
+    active = {step: snapshots[step][0] for step in budgets}
     stats = []
-    for step in STEPS:
+    for step in budgets:
         current = snapshots[step]
-        following = snapshots[min(step + 1, max(STEPS))][0]
-        if step < max(STEPS):
+        following = snapshots[min(step + 1, max(budgets))][0]
+        if step < max(budgets):
             stats.extend(
                 dict(step=step, **row)
                 for row in class_statistics(current, following, target, mask, cutoff, spec.mode)

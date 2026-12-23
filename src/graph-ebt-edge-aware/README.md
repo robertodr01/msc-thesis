@@ -61,3 +61,24 @@ split. Use repeated model arguments to include all pilots. Optional
 pool steps override the calibration-selected refinement budget for a
 descriptive diversity curve, with the low-FP cutoff separately fit in
 calibration at each step. Validation artifacts do not use test labels.
+
+## Thinking longer and preregistered seed replication
+
+From the repository root on Mac:
+
+```zsh
+zsh src/graph-ebt-edge-aware/scripts/thinking_mac.zsh
+zsh src/graph-ebt-edge-aware/scripts/confirm_seeds.zsh
+# Optional short T0/T1/T2 training-length pilots, after frozen analysis:
+zsh src/graph-ebt-edge-aware/scripts/training_length_mac.zsh
+```
+
+The first command evaluates frozen checkpoints. The second runs the
+50-epoch MPS FP32 confirmation only when launched explicitly. It first
+re-evaluates seed 42 with paired bootstrap and then trains the two new
+seeds. Provide E0_SEED43 and/or E0_SEED44 as checkpoint paths to reuse
+matching 50-epoch controls. Output defaults to a new directory under
+artifacts/ebt-edge-aware. EDGE_THINKING_OUT, EDGE_CONFIRM_OUT and
+EDGE_LENGTH_OUT override the respective output roots. The confirmation
+script writes a notebook copy and per-seed and aggregate CSV tables.
+See [protocol and audit](THINKING_LONGER.md).

@@ -1,12 +1,22 @@
 """Oracle alignment and local displacement along frozen energy trajectories."""
 
 import numpy as np
-from graph_ebt_rwpe.completion import presence_logits
+from graph_ebt_rwpe.completion import decode_bonds, presence_logits
 from scipy.special import softmax
 
 
 def landscape_rows(
-    snapshots, target, mask, mode, indices, positive_weight, *, scales=None, gain=None
+    snapshots,
+    target,
+    mask,
+    mode,
+    indices,
+    positive_weight,
+    *,
+    scales=None,
+    gain=None,
+    noise=None,
+    cutoff=None,
 ):
     """Compare gradients of CE in the same variable used by the inner energy update."""
     positive = (target > 0) & mask
@@ -22,7 +32,8 @@ def landscape_rows(
         p = softmax(z, axis=-1)
         ambient = mode == "official_ebt_gradient"
         # Ambient probability variables are treated as raw scores in the local CE proxy.
-        origin = p if ambient else z
+        latent = z if noise is None else z + noise[step]
+        origin = softmax(latent, axis=-1) if ambient else latent
         energy_gradient = (gp if ambient else gz) * mask[..., None]
         ce_gradient = (softmax(origin, axis=-1) - labels) * mask[..., None]
 
@@ -85,6 +96,13 @@ def landscape_rows(
                     np.abs((rebase - descent + normalization - update)[indices]).max()
                 ),
             )
+        if following is not None and cutoff is not None:
+            current_decoded = decode_bonds(z, cutoff, mask)
+            next_decoded = decode_bonds(snapshots[step + 1][0], cutoff, mask)
+            correct = (current_decoded == target) & mask
+            next_correct = (next_decoded == target) & mask
+            row["corrected_per_graph"] = float((~correct & next_correct)[indices].sum(1).mean())
+            row["spoiled_per_graph"] = float((correct & ~next_correct)[indices].sum(1).mean())
         if following is not None:
             next_p = softmax(snapshots[step + 1][0], axis=-1)
             row["probability_update_norm"] = float(
